@@ -4,7 +4,7 @@ description: Query files and repositories, recover compressed evidence, and conf
 license: MIT
 metadata:
   author: maxgfr
-  version: "1.2.13"
+  version: "1.2.14"
 ---
 
 # Scopelet
