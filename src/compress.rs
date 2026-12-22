@@ -2252,20 +2252,33 @@ static CARGO_BLOCK: LazyLock<regex::Regex> =
 static CARGO_PANIC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^thread '([^']+)'(?: \(\d+\))? panicked at (\S+?):(\d+):\d+:?$").unwrap()
 });
-static PYTEST_SUMMARY: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^(?:FAILED|ERROR) (\S+)(?: - .*)?$").unwrap());
+static PYTEST_SUMMARY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // A parameter may hold spaces: `test_x[foo bar]`.
+    regex::Regex::new(r"^(?:FAILED|ERROR) (\S+?::[^\s\[]+\[.*?\]|\S+)(?: - .*)?$").unwrap()
+});
 static PYTEST_SECTION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^_{3,} (.+?) _{3,}$").unwrap());
 static PYTEST_LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(\S+\.py):(\d+): ").unwrap());
 static JEST_TITLE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\s*● (.+)$").unwrap());
-static VITEST_TITLE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^\s*FAIL\s+(\S+) > (.+)$").unwrap());
+/// The test file whose failures follow, as jest names it: its path, behind
+/// a project's name and before its duration when it has them.
+static JEST_FILE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\s*(?:FAIL|PASS)\s+(\S.*?)(?:\s+\([^()]*\))?\s*$").unwrap()
+});
+/// A failed test, or a file that could not run (`FAIL a.test.ts [ a.test.ts ]`),
+/// behind its project's name when it has one (`|web|`).
+static VITEST_TITLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\s*FAIL\s+((?:\|[^|]+\|\s+)?\S+)(?: > (.+)|\s+\[ \S+ \]\s*)$").unwrap()
+});
 static JS_LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?:\(|at |❯ )([^()\s]+?):(\d+):\d+\)?\s*$").unwrap());
 static GO_FAIL: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\s*--- FAIL: (\S+) \(").unwrap());
+/// A package's result: what follows is another package's.
+static GO_PACKAGE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^(?:ok|FAIL|\?)\s+\S+\t").unwrap());
 static GO_MARKER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^=== (RUN|PAUSE|CONT|NAME)\s+(\S+)$").unwrap());
 static GO_LOCATION: LazyLock<regex::Regex> =
@@ -2284,23 +2297,30 @@ struct Failure {
 /// first frame outside `node_modules`) and go test (`--- FAIL:`, or a test
 /// that panicked, with its log or frame location). Empty when the output
 /// matches none of them: nothing is guessed.
+///
+/// Two failures of one name are two failures when they come from different
+/// test binaries, files or packages (every crate has a `tests::it_works`):
+/// a count that merges them says fewer tests fail than do.
 fn failures(text: &str) -> Vec<Failure> {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut found: Vec<Failure> = Vec::new();
-    // Each name once, in order of first appearance: a run of thousands of
-    // failures is not compared against every failure before it.
-    let mut named: HashSet<String> = HashSet::default();
-    let mut add = |name: &str, location: Option<String>| {
-        if named.insert(name.to_owned()) {
+    // Each name once in its scope, in order of first appearance: a run of
+    // thousands of failures is not compared against every failure before it.
+    let mut named: HashSet<(String, String)> = HashSet::default();
+    let mut add = |scope: &str, name: &str, location: Option<String>| {
+        if named.insert((scope.to_owned(), name.to_owned())) {
             found.push(Failure {
                 name: name.to_owned(),
                 location,
             });
         }
     };
-    // cargo test
+    // cargo test: each binary ends with its `test result:`.
+    let mut binary = 0usize;
     for (i, line) in lines.iter().enumerate() {
-        if let Some(block) = CARGO_BLOCK.captures(line) {
+        if line.starts_with("test result: ") {
+            binary += 1;
+        } else if let Some(block) = CARGO_BLOCK.captures(line) {
             let name = &block[1];
             let location = lines[i + 1..]
                 .iter()
@@ -2308,7 +2328,7 @@ fn failures(text: &str) -> Vec<Failure> {
                 .find_map(|l| CARGO_PANIC.captures(l))
                 .filter(|p| &p[1] == name)
                 .map(|p| format!("{}:{}", &p[2], &p[3]));
-            add(name, location);
+            add(&format!("cargo {binary}"), name, location);
         }
     }
     // pytest
@@ -2321,32 +2341,46 @@ fn failures(text: &str) -> Vec<Failure> {
                 .map(|c| (i, c.get(1).unwrap().as_str()))
         })
         .collect();
+    // Sections by the test they name: `test_x`, the `test_x` of
+    // `TestCase.test_x`, or the file of `ERROR collecting FILE`.
+    let mut titles: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (k, (_, title)) in sections.iter().enumerate() {
+        let test = title.strip_prefix("ERROR collecting ").unwrap_or_else(|| {
+            let named = title.find('[').unwrap_or(title.len());
+            &title[title[..named].rfind('.').map_or(0, |i| i + 1)..]
+        });
+        titles.entry(test).or_default().push(k);
+    }
+    // The `file:line` locations of a section, in order.
+    let locations = |k: usize| {
+        let start = sections[k].0 + 1;
+        let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
+        lines[start..end]
+            .iter()
+            .take_while(|l| !l.starts_with("====="))
+            .filter_map(|l| PYTEST_LOCATION.captures(l))
+    };
     for line in &lines {
         let Some(summary) = PYTEST_SUMMARY.captures(line) else {
             continue;
         };
-        let id = &summary[1];
-        let test = id.rsplit("::").next().unwrap_or(id);
-        // Built once per summary line, not once per section it is tried on.
-        let method = format!(".{test}");
-        let location = sections
-            .iter()
-            .position(|(_, title)| {
-                *title == test
-                    || title.ends_with(&method)
-                    || title.strip_prefix("ERROR collecting ") == Some(id)
-            })
-            .and_then(|k| {
-                let start = sections[k].0 + 1;
-                let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
-                lines[start..end]
-                    .iter()
-                    .take_while(|l| !l.starts_with("====="))
-                    .filter_map(|l| PYTEST_LOCATION.captures(l))
-                    .last()
-                    .map(|c| format!("{}:{}", &c[1], &c[2]))
-            });
-        add(id, location);
+        let id = summary.get(1).unwrap().as_str();
+        // A parameter is part of the test's name, whatever it holds.
+        let named = id.find('[').unwrap_or(id.len());
+        let test = id[..named].rfind("::").map_or(id, |i| &id[i + 2..]);
+        let file = id[..named].split("::").next().unwrap_or(id);
+        // Two files may each fail a test of this name: its section is the
+        // one that goes through its own file. One that no section names for
+        // sure gets no location rather than another test's.
+        let titled = titles.get(test).map_or(&[][..], Vec::as_slice);
+        let own = |k: &usize| locations(*k).any(|c| &c[1] == file);
+        let location = match titled {
+            [only] => Some(*only),
+            several => several.iter().copied().find(|k| own(k)),
+        }
+        .and_then(|k| locations(k).last())
+        .map(|c| format!("{}:{}", &c[1], &c[2]));
+        add("pytest", id, location);
     }
     // jest and vitest
     let js_location = |from: usize| {
@@ -2357,17 +2391,21 @@ fn failures(text: &str) -> Vec<Failure> {
             .find_map(|l| JS_LOCATION.captures(l))
             .map(|c| format!("{}:{}", &c[1], &c[2]))
     };
+    let mut file = "";
     for (i, line) in lines.iter().enumerate() {
         if let Some(title) = JEST_TITLE.captures(line) {
             let name = title[1].trim();
             if name != "Console" {
-                add(name, js_location(i + 1));
+                add(&format!("jest {file}"), name, js_location(i + 1));
             }
         } else if let Some(title) = VITEST_TITLE.captures(line) {
-            add(
-                &format!("{} > {}", &title[1], title[2].trim()),
-                js_location(i + 1),
-            );
+            let name = match title.get(2) {
+                Some(test) => format!("{} > {}", &title[1], test.as_str().trim()),
+                None => title[1].to_owned(),
+            };
+            add("vitest", &name, js_location(i + 1));
+        } else if let Some(named) = JEST_FILE.captures(line) {
+            file = named.get(1).unwrap().as_str();
         }
     }
     // go test
@@ -2405,10 +2443,20 @@ fn failures(text: &str) -> Vec<Failure> {
     // thousands of tests is not read again for each failure.
     let mut streaming: Option<&str> = None;
     let mut first: HashMap<&str, String> = HashMap::default();
+    let mut package = String::from("go 0");
+    let mut packages = 0usize;
     for (i, line) in lines.iter().enumerate() {
         if let Some(fail) = GO_FAIL.captures(line) {
             let name = fail.get(1).unwrap().as_str();
-            add(name, first.get(name).cloned().or_else(|| below(i, name)));
+            add(
+                &package,
+                name,
+                first.get(name).cloned().or_else(|| below(i, name)),
+            );
+        } else if GO_PACKAGE.is_match(line) {
+            packages += 1;
+            package = format!("go {packages}");
+            first.clear();
         } else if let Some(marker) = GO_MARKER.captures(line) {
             let name = marker.get(2).unwrap().as_str();
             streaming = (&marker[1] != "PAUSE").then_some(name);
@@ -2418,7 +2466,11 @@ fn failures(text: &str) -> Vec<Failure> {
                     l.starts_with("=== ") || l.starts_with("--- ") || l.starts_with("panic: ")
                 });
                 if next.is_some_and(|l| l.starts_with("panic: ")) {
-                    add(name, first.get(name).cloned().or_else(|| below(i, name)));
+                    add(
+                        &package,
+                        name,
+                        first.get(name).cloned().or_else(|| below(i, name)),
+                    );
                 }
                 // A rerun (`-count`) is located by its own lines.
                 first.remove(name);

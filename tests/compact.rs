@@ -1445,6 +1445,79 @@ fn failures_of_each_runner_are_named_below_the_header() {
     }
 }
 
+/// Every crate has a `tests::it_works`, every jest file that cannot be parsed
+/// reports the same title: failures of one name in two binaries, files or
+/// packages are two failures. The line said `failed=1` above a summary
+/// counting two, and named one of the places to look.
+#[test]
+fn failures_that_share_a_name_are_counted_and_located_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = |krate: &str| {
+        format!(
+            "running 201 tests\n{}failures:\n\n---- tests::it_works stdout ----\nthread 'tests::it_works' panicked at crates/{krate}/src/lib.rs:9:5:\nassertion failed\n\nfailures:\n    tests::it_works\n\ntest result: FAILED. 200 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            passes(200)
+        )
+    };
+    let section = |title: &str, at: &str| {
+        format!(
+            "______________________________ {title} ______________________________\n\n>       assert 1 == 2\nE       assert 1 == 2\n\n{at}: AssertionError\n"
+        )
+    };
+    let pytest = format!(
+        "{}{}{}{}=========================== short test summary info ============================\nFAILED tests/test_a.py::test_x[foo bar] - assert [1] == [2]\nFAILED tests/test_a.py::test_y - assert 1 == 2\nFAILED tests/test_b.py::test_y - assert 1 == 2\n========= 3 failed, 600 passed in 3.2s =========\n",
+        passes(600),
+        section("test_x[foo bar]", "tests/test_a.py:12"),
+        section("test_y", "tests/test_a.py:20"),
+        section("test_y", "tests/test_b.py:30"),
+    );
+    let suite = |file: &str| {
+        format!(
+            "FAIL {file} (5.1 s)\n  \u{25cf} Test suite failed to run\n\n    SyntaxError: Unexpected token\n\n      at Object.<anonymous> ({file}:1:1)\n\n"
+        )
+    };
+    let suites = suite("src/a.test.js") + &suite("src/b.test.js");
+    // Past twenty files jest prints every failure again: still two.
+    let jest = format!(
+        "{}{suites}Summary of all failing tests\n{suites}Test Suites: 2 failed, 200 passed\n",
+        passes(600)
+    );
+    let vitest = format!(
+        "{} FAIL  |web| src/a.test.ts [ src/a.test.ts ]\nError: Cannot find module\n \u{276f} src/a.test.ts:1:1\n\n FAIL  |web| src/b.test.ts > b > adds\nAssertionError: no\n \u{276f} src/b.test.ts:7:3\n",
+        passes(600)
+    );
+    let go = |package: &str| {
+        format!(
+            "--- FAIL: TestNew (0.00s)\n    {package}_test.go:9: boom\nFAIL\nFAIL\texample.com/{package}\t0.1s\n"
+        )
+    };
+    for (raw, expected) in [
+        (
+            cargo("a") + &cargo("b"),
+            "failed=2: tests::it_works (crates/a/src/lib.rs:9), tests::it_works (crates/b/src/lib.rs:9)",
+        ),
+        (
+            pytest,
+            "failed=3: tests/test_a.py::test_x[foo bar] (tests/test_a.py:12), tests/test_a.py::test_y (tests/test_a.py:20), tests/test_b.py::test_y (tests/test_b.py:30)",
+        ),
+        (
+            jest,
+            "failed=2: Test suite failed to run (src/a.test.js:1), Test suite failed to run (src/b.test.js:1)",
+        ),
+        (
+            vitest,
+            "failed=2: |web| src/a.test.ts (src/a.test.ts:1), |web| src/b.test.ts > b > adds (src/b.test.ts:7)",
+        ),
+        (
+            passes(600) + &go("a") + &go("b"),
+            "failed=2: TestNew (a_test.go:9), TestNew (b_test.go:9)",
+        ),
+    ] {
+        let text = test_view(dir.path(), &raw);
+        assert_eq!(action_line(&text), Some(expected), "{text}");
+        assert_eq!(original(dir.path(), &text), raw.as_bytes());
+    }
+}
+
 /// Five failures are named and the rest counted; output no runner format
 /// matches gets no line rather than a guess, and only test views get one.
 #[test]
