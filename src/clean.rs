@@ -136,6 +136,27 @@ pub(crate) fn template(line: &str) -> String {
 /// `template` into a caller-owned buffer, so a scan over many lines allocates
 /// once instead of once per line.
 pub(crate) fn template_into(line: &str, out: &mut String) {
+    template_with(line, out, |_, _| {});
+}
+
+/// The masked parts of a line, in order: the byte range of a whole number,
+/// None for any other (a measurement, a hash, a counter inside a name).
+/// Lines of one template have as many parts, each in the same place.
+pub(crate) fn numbers_into(line: &str, key: &mut String, out: &mut Vec<Option<(u32, u32)>>) {
+    out.clear();
+    template_with(line, key, |start, end| {
+        let number = line.as_bytes()[start..end].iter().all(u8::is_ascii_digit);
+        let whole = start == 0 || !line.as_bytes()[start - 1].is_ascii_alphanumeric();
+        out.push((number && whole).then_some((start as u32, end as u32)));
+    });
+}
+
+/// The byte ranges of a line's timestamps.
+pub(crate) fn timestamps(line: &str) -> Vec<std::ops::Range<usize>> {
+    TIMESTAMP.find_iter(line).map(|m| m.range()).collect()
+}
+
+fn template_with(line: &str, out: &mut String, mut masked: impl FnMut(usize, usize)) {
     out.clear();
     out.reserve(line.len());
     let bytes = line.as_bytes();
@@ -151,6 +172,7 @@ pub(crate) fn template_into(line: &str, out: &mut String) {
             let start = i;
             if let Some(end) = uuid_at(bytes, start).or_else(|| measurement_at(line, start)) {
                 out.push('#');
+                masked(start, end);
                 i = end;
                 continue;
             }
@@ -167,6 +189,7 @@ pub(crate) fn template_into(line: &str, out: &mut String) {
                 || (word.len() >= 7 && digits > 0 && word.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 out.push('#');
+                masked(start, i);
             } else {
                 // A trailing counter inside a name (`module12`, `shard3`) is
                 // an index, not part of the name: `module12.test.js` and
@@ -175,6 +198,7 @@ pub(crate) fn template_into(line: &str, out: &mut String) {
                 out.push_str(stem);
                 if stem.len() < word.len() {
                     out.push('#');
+                    masked(start + stem.len(), i);
                 }
             }
         } else if bytes[i].is_ascii() {

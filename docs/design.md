@@ -447,7 +447,13 @@ only by its time folds while counters and identifiers in an error stay
 visible. A record whose text fits the budget with one indent byte per line and
 a few labels folds identical lines only: the numbers that tell similar lines
 apart are often the evidence, and showing them costs no more than the budget
-already allows. When at least 90% of a record's lines (20 or more) sit in
+already allows. In a text that does not fit, a number that takes at most eight
+values over ten or more lines of one template is a state, not a counter (a
+status, an exit code, a ready flag): lines where it has a value that at most a
+tenth of them have leave the group, one group per value and at most eight per
+template, and rank with a failure's detail, so nine hundred `200` never stand
+for the one `500`. Times, measurements and counters inside a name do not
+count, and a file read or an install keeps its own ranking. When at least 90% of a record's lines (20 or more) sit in
 folded groups, its remaining singletons are promoted ahead of context, because
 the rare line among noise is usually the evidence being looked for. All of
 these markers are metadata, never bytes claimed to occur in the source.
