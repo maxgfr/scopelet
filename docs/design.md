@@ -610,7 +610,9 @@ outside the Go toolchain; under `-v` a log line belongs to the test named by
 the `=== RUN`, `=== CONT` or `=== NAME` line above it and to the tests that
 one is nested in, since parallel tests interleave, and without `-v` to the
 `--- FAIL` line above it and to that test's parents; the first such line is
-taken, a log and an assertion being written alike). An unrecognized format gets no line. A cargo run
+taken, a log and an assertion being written alike). An unrecognized format gets no line. Failures of one name in two test binaries,
+files or packages are two failures; a location that could be another
+test's is left out. A cargo run
 over two or more test binaries also gets `totals runs=N passed=P failed=F
 ignored=I (every test result line, omitted ones included)`, summed from every
 `test result:` line, since a view rarely has room for all of them and summing
