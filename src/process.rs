@@ -87,6 +87,8 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
 /// Turn SIGINT, SIGTERM and SIGHUP into `cancel`, replacing whatever the
 /// caller left (an ignored SIGHUP under `nohup`, say), so a wrapped command is
 /// stopped and its status reported (130) instead of this process dying first.
+/// An ignored SIGCHLD goes back to its default: under it a finished child
+/// leaves no status, and its output would be lost with it.
 ///
 /// A direct `sigaction` rather than a signal-handling crate: on Apple
 /// platforms that crate links the Foundation framework, whose loading cost
@@ -104,6 +106,8 @@ pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
         CANCEL.set(cancel).is_ok(),
         "termination handler already installed"
     );
+    // SAFETY: restores a default disposition; no handler is involved.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: a zeroed sigaction is a valid starting value, and the
         // handler only touches an initialized atomic.

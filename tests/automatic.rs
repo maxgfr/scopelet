@@ -3158,3 +3158,157 @@ fn a_panic_shows_the_original_output_and_the_exit_code_of_the_command() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"{}\n", "{output:?}");
 }
+
+/// Once a command ran, its output is shown and its exit code returned, even
+/// when its reader is gone, the cache breaks or the parent ignores its
+/// children: each of these once ended in status 2 or 134 with a stream lost.
+#[cfg(unix)]
+#[test]
+fn nothing_that_fails_after_a_command_ran_loses_its_output_or_exit_code() {
+    use std::process::{Command as Process, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let scopelet = || {
+        let mut command = Process::new(assert_cmd::cargo::cargo_bin!("scopelet"));
+        command
+            .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+            .env("SCOPELET_CACHE_DIR", &cache)
+            .env("CACHE", &cache)
+            .stdin(Stdio::null());
+        command
+    };
+    let closed = || std::io::pipe().unwrap().1;
+    let script = "echo shown; echo reason >&2; exit 3";
+
+    // `scopelet run ... | head -0`: stderr and the status still count.
+    let output = scopelet()
+        .args(["run", "--auto", "--", "sh", "-c", script])
+        .stdout(closed())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.stderr, b"reason\n", "{output:?}");
+    // The same with nobody reading stderr, where Scopelet has a word to say.
+    for (args, code) in [
+        (vec!["run", "--auto", "--", "scopelet-no-such-program"], 127),
+        (
+            vec!["run", "--auto", "--timeout", "1", "--", "sleep", "30"],
+            124,
+        ),
+        (vec!["query", "--file", "no-such-file"], 2),
+    ] {
+        let status = scopelet().args(&args).stderr(closed()).status().unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
+
+    // A parent that ignores SIGCHLD leaves no status to wait for.
+    let mut parent = Process::new("sh");
+    parent
+        .args(["-c", "trap '' CHLD; exec \"$0\" \"$@\""])
+        .arg(assert_cmd::cargo::cargo_bin!("scopelet"))
+        .args(["run", "--auto", "--", "sh", "-c", script])
+        .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+        .env("SCOPELET_CACHE_DIR", &cache);
+    let output = parent.output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.stdout, b"shown\n", "{output:?}");
+
+    // The cache goes away while the command runs: `run` has no view to give.
+    let breaks = format!("rm -rf \"$CACHE\"; echo x > \"$CACHE\"; {script}");
+    for output in [["--output", "json"], ["--output", "compact"]] {
+        let _ = fs::remove_file(&cache);
+        let output = scopelet()
+            .arg("run")
+            .args(output)
+            .args(["--", "sh", "-c", &breaks])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(output.stdout, b"shown\n", "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with("reason\n{\"error\":"), "{stderr}");
+    }
+}
+
+/// More than Scopelet compresses is passed on whole, not refused.
+#[test]
+fn compress_passes_on_an_input_over_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "one more line\n".repeat((33 << 20) / 14);
+    let output = cli(dir.path())
+        .arg("compress")
+        .write_stdin(raw.clone())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(
+        output.stdout == raw.as_bytes(),
+        "{} bytes",
+        output.stdout.len()
+    );
+}
+
+/// A reader that left wants no more; a disk that is full is another matter:
+/// the output is lost, and only the error and the status can say so.
+#[cfg(unix)]
+#[test]
+fn output_that_could_not_be_written_is_not_a_success() {
+    let dir = tempfile::tempdir().unwrap();
+    for (own, expected) in [(0, 2), (3, 3)] {
+        let shown = fs::File::create(dir.path().join("shown")).unwrap();
+        let script = format!("echo shown; echo reason >&2; exit {own}");
+        // No file may grow: every write to one fails, as on a full disk.
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+            .arg(assert_cmd::cargo::cargo_bin!("scopelet"))
+            .args(["run", "--auto", "--", "sh", "-c", &script])
+            .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+            .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
+            .stdout(shown)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        assert!(
+            stderr.contains("reason\n") && stderr.contains("{\"error\":\"write output: "),
+            "{stderr}"
+        );
+    }
+}
+
+/// Passing on an input without end still stops when it is told to.
+#[cfg(unix)]
+#[test]
+fn compress_stops_when_terminated_while_it_passes_its_input_on() {
+    use std::io::Write;
+    use std::process::{Command as Process, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Process::new(assert_cmd::cargo::cargo_bin!("scopelet"))
+        .arg("compress")
+        .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+        .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mebibyte = "one more line\n".repeat((1 << 20) / 14);
+    for _ in 0..40 {
+        input.write_all(mebibyte.as_bytes()).unwrap();
+    }
+    // SAFETY: signals the child just started, which has not been waited for.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    for _ in 0..40 {
+        if input.write_all(mebibyte.as_bytes()).is_err() {
+            break;
+        }
+    }
+    drop(input);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+}

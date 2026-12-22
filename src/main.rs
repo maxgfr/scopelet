@@ -213,10 +213,15 @@ fn main() {
     match execute(Cli::parse()) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("{}", json!({"error":format!("{error:#}")}));
+            say(&json!({"error":format!("{error:#}")}));
             std::process::exit(2);
         }
     }
+}
+
+/// A line on stderr. Unlike `eprintln!`, a stderr nobody reads is no panic.
+fn say(line: &dyn std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Write one of a command's streams where the command wrote it.
@@ -227,6 +232,20 @@ fn emit(bytes: &[u8], stderr: bool) -> std::io::Result<()> {
         let mut stdout = std::io::stdout();
         stdout.write_all(bytes)?;
         stdout.flush()
+    }
+}
+
+/// `emit` for a command that ran, whose status `code` stands. A reader that
+/// left takes nothing with it; output that could not be written (a full disk)
+/// is lost, so it is reported and never ends as a success.
+fn deliver(bytes: &[u8], stderr: bool, code: &mut i32) {
+    if let Err(error) = emit(bytes, stderr)
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        say(&json!({"error":format!("write output: {error}")}));
+        if *code == 0 {
+            *code = 2;
+        }
     }
 }
 
@@ -247,7 +266,7 @@ fn pass_through_on_panic(
             let _ = emit(bytes, *stderr);
         }
         if let Some(note) = &note {
-            let _ = writeln!(std::io::stderr(), "{note}");
+            say(note);
         }
         std::process::exit(code);
     }));
@@ -448,11 +467,11 @@ fn execute(cli: Cli) -> Result<i32> {
                     Some(std::io::ErrorKind::PermissionDenied) => (126, "permission denied"),
                     _ => return Err(error),
                 };
-                eprintln!("scopelet: {}: {}", command[0], reason.1);
+                say(&format!("scopelet: {}: {}", command[0], reason.1));
                 return Ok(reason.0);
             }
         };
-        let code = process::exit_code(&result);
+        let mut code = process::exit_code(&result);
         let incomplete =
             result.capped || result.drain_incomplete || result.timed_out || result.interrupted;
         let note = incomplete.then(|| {
@@ -484,10 +503,10 @@ fn execute(cli: Cli) -> Result<i32> {
                 &anchors,
             );
             written.fetch_add(1, Ordering::SeqCst);
-            emit(&output, stderr)?;
+            deliver(&output, stderr, &mut code);
         }
         if let Some(note) = note {
-            eprintln!("{note}");
+            say(&note);
         }
         return Ok(code);
     }
@@ -501,14 +520,26 @@ fn execute(cli: Cli) -> Result<i32> {
             "max_bytes must be 1024..1048576"
         );
         let mut bytes = Vec::new();
-        std::io::stdin()
+        let read = std::io::stdin()
             .take(MAX_INPUT as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= MAX_INPUT, "input exceeds 32 MiB");
+            .read_to_end(&mut bytes);
         let bytes: &'static [u8] = bytes.leak();
+        if read.is_err() || bytes.len() > MAX_INPUT {
+            // Cut short, or too large to compress: passed on as it comes.
+            emit(bytes, false)?;
+            read?;
+            let mut chunk = vec![0; 1 << 16];
+            while !cancel.load(Ordering::SeqCst) {
+                match std::io::stdin().read(&mut chunk)? {
+                    0 => return Ok(0),
+                    n => emit(&chunk[..n], false)?,
+                }
+            }
+            return Ok(130);
+        }
         pass_through_on_panic(vec![(bytes, false)], None, 0);
         let output = compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
-        std::io::stdout().write_all(&output)?;
+        emit(&output, false)?;
         return Ok(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             130
         } else {
@@ -678,93 +709,105 @@ fn execute(cli: Cli) -> Result<i32> {
                 MAX_INPUT,
                 cancel.clone(),
             )?;
-            let code = process::exit_code(&result);
-            let mut data = Dataset::default();
-            data.notes.push(format!("command exit_code={code}; stdin closed; stdout and stderr captured independently, interleaving is not reconstructed"));
-            if result.capped || result.drain_incomplete || result.timed_out || result.interrupted {
-                data.incomplete("command interrupted, timed out or output exceeded 32 MiB per stream; saved bytes are partial".into());
-            }
-            // Preserve both streams even if parsing one fails.
-            let stdout_blob = store.put("blob", &result.stdout)?;
-            let stderr_blob = store.put("blob", &result.stderr)?;
-            let parsed = (|| -> Result<()> {
-                sources::ingest(
-                    &mut data,
-                    &store,
-                    "stdout",
-                    result.stdout.clone(),
-                    None,
-                    format,
-                )?;
-                sources::ingest(
-                    &mut data,
-                    &store,
-                    "stderr",
-                    result.stderr.clone(),
-                    None,
-                    Format::Text,
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = parsed {
-                print(
-                    &json!({"exit_code":code,"capture_complete":!result.capped && !result.drain_incomplete && !result.timed_out && !result.interrupted,"parse_error":format!("{error:#}"),"stdout":stdout_blob,"stderr":stderr_blob}),
-                )?;
-                return Ok(code);
-            }
-            let mut chunks = Vec::new();
-            for mut record in std::mem::take(&mut data.records) {
-                if record.value.is_some() {
-                    chunks.push(record);
-                    continue;
+            let mut code = process::exit_code(&result);
+            let whole = !(result.capped
+                || result.drain_incomplete
+                || result.timed_out
+                || result.interrupted);
+            let stdout: &'static [u8] = result.stdout.leak();
+            let stderr: &'static [u8] = result.stderr.leak();
+            let streams = [(stdout, false), (stderr, true)];
+            pass_through_on_panic(streams.to_vec(), None, code);
+            // The command ran: whatever fails from here on shows what it
+            // printed, says why, and keeps its status.
+            let report = || -> Result<()> {
+                let mut data = Dataset::default();
+                data.notes.push(format!("command exit_code={code}; stdin closed; stdout and stderr captured independently, interleaving is not reconstructed"));
+                if !whole {
+                    data.incomplete("command interrupted, timed out or output exceeded 32 MiB per stream; saved bytes are partial".into());
                 }
-                let text = std::mem::take(&mut record.text);
-                // Adapt block size so newline-heavy captures cannot create millions of records.
-                let block_lines = text.split_inclusive('\n').count().div_ceil(10_000).max(20);
-                let mut lines = text.split_inclusive('\n').peekable();
-                let mut start = 1;
-                while lines.peek().is_some() {
-                    let mut text = String::new();
-                    let mut count = 0;
-                    for line in lines.by_ref().take(block_lines) {
-                        text.push_str(line);
-                        count += 1;
+                // Preserve both streams even if parsing one fails.
+                let stdout_blob = store.put("blob", stdout)?;
+                let stderr_blob = store.put("blob", stderr)?;
+                let parsed = (|| -> Result<()> {
+                    sources::ingest(&mut data, &store, "stdout", stdout.to_vec(), None, format)?;
+                    sources::ingest(
+                        &mut data,
+                        &store,
+                        "stderr",
+                        stderr.to_vec(),
+                        None,
+                        Format::Text,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(error) = parsed {
+                    print(
+                        &json!({"exit_code":code,"capture_complete":whole,"parse_error":format!("{error:#}"),"stdout":stdout_blob,"stderr":stderr_blob}),
+                    )?;
+                    return Ok(());
+                }
+                let mut chunks = Vec::new();
+                for mut record in std::mem::take(&mut data.records) {
+                    if record.value.is_some() {
+                        chunks.push(record);
+                        continue;
                     }
-                    chunks.push(Record {
-                        text,
-                        start_line: Some(start),
-                        end_line: Some(start + count - 1),
-                        ..record.clone()
-                    });
-                    start += count;
+                    let text = std::mem::take(&mut record.text);
+                    // Adapt block size so newline-heavy captures cannot create millions of records.
+                    let block_lines = text.split_inclusive('\n').count().div_ceil(10_000).max(20);
+                    let mut lines = text.split_inclusive('\n').peekable();
+                    let mut start = 1;
+                    while lines.peek().is_some() {
+                        let mut text = String::new();
+                        let mut count = 0;
+                        for line in lines.by_ref().take(block_lines) {
+                            text.push_str(line);
+                            count += 1;
+                        }
+                        chunks.push(Record {
+                            text,
+                            start_line: Some(start),
+                            end_line: Some(start + count - 1),
+                            ..record.clone()
+                        });
+                        start += count;
+                    }
                 }
-            }
-            data.records = chunks;
-            if let Some(query) = focus {
-                pipeline::apply(&mut data, &[Operation::Rank { query }])?;
-            } else if code != 0 {
-                // Failed command: last stderr/stdout blocks first. Everything stays recoverable.
-                data.records.reverse();
-                // JSON records carry no line numbers, so do not promise them here.
-                data.notes.push("Failed command: blocks displayed from the end of stderr, then stdout; each record keeps its source label, and line numbers where it has them.".into());
-            }
-            data.examined = 2;
-            if matches!(output, Output::Compact) {
-                let prefix =
-                    format!("exit_code={code} stdout={stdout_blob} stderr={stderr_blob}\n");
-                ensure!(budget >= prefix.len() + 512, "compact run budget too small");
-                let text = compress::compact(&data, &store, budget - prefix.len())?;
-                std::io::stdout().write_all(format!("{prefix}{text}").as_bytes())?;
-                return Ok(code);
-            }
-            let envelope_bytes = serde_json::to_vec(
+                data.records = chunks;
+                if let Some(query) = focus {
+                    pipeline::apply(&mut data, &[Operation::Rank { query }])?;
+                } else if code != 0 {
+                    // Failed command: last stderr/stdout blocks first. Everything stays recoverable.
+                    data.records.reverse();
+                    // JSON records carry no line numbers, so do not promise them here.
+                    data.notes.push("Failed command: blocks displayed from the end of stderr, then stdout; each record keeps its source label, and line numbers where it has them.".into());
+                }
+                data.examined = 2;
+                if matches!(output, Output::Compact) {
+                    let prefix =
+                        format!("exit_code={code} stdout={stdout_blob} stderr={stderr_blob}\n");
+                    ensure!(budget >= prefix.len() + 512, "compact run budget too small");
+                    let text = compress::compact(&data, &store, budget - prefix.len())?;
+                    emit(format!("{prefix}{text}").as_bytes(), false)?;
+                    return Ok(());
+                }
+                let envelope_bytes = serde_json::to_vec(
                 &json!({"exit_code":code,"stdout":stdout_blob,"stderr":stderr_blob,"result":null}),
             )?
             .len();
-            let view = render::render(&data, &store, mode, budget - envelope_bytes, 0)?;
-            print(
-                &json!({"exit_code":code,"stdout":stdout_blob,"stderr":stderr_blob,"result":view}),
-            )?;
+                let view = render::render(&data, &store, mode, budget - envelope_bytes, 0)?;
+                print(
+                    &json!({"exit_code":code,"stdout":stdout_blob,"stderr":stderr_blob,"result":view}),
+                )?;
+                Ok(())
+            };
+            if let Err(error) = report() {
+                for (bytes, stderr) in streams {
+                    deliver(bytes, stderr, &mut code);
+                }
+                say(&json!({"error":format!("{error:#}")}));
+            }
             return Ok(code);
         }
         Cmd::Expand {
