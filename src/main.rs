@@ -275,6 +275,33 @@ fn pass_through_on_panic(
     written
 }
 
+/// What the capture limit left out of each stream, for a note.
+fn left_out(result: &process::Captured) -> String {
+    [
+        ("stdout", &result.stdout, result.stdout_gap),
+        ("stderr", &result.stderr, result.stderr_gap),
+    ]
+    .into_iter()
+    .filter_map(|(name, saved, gap)| Some(format!("; {name}: {}", gap?.describe(saved))))
+    .collect()
+}
+
+/// Both streams for the rest of this process, each with a line where the
+/// capture limit left some out: what is saved, shown or passed on never joins
+/// two lines that did not follow each other.
+fn marked_streams(result: process::Captured) -> (&'static [u8], &'static [u8]) {
+    let mark = |saved: Vec<u8>, gap: Option<process::Gap>| -> &'static [u8] {
+        match gap {
+            Some(gap) => gap.mark(saved).leak(),
+            None => saved.leak(),
+        }
+    };
+    (
+        mark(result.stdout, result.stdout_gap),
+        mark(result.stderr, result.stderr_gap),
+    )
+}
+
 /// A byte size: digits with an optional K, M or G suffix (binary multiples).
 fn parse_size(text: &str) -> Result<u64, String> {
     let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
@@ -476,13 +503,13 @@ fn execute(cli: Cli) -> Result<i32> {
         let mut code = process::exit_code(&result);
         let incomplete =
             result.capped || result.drain_incomplete || result.timed_out || result.interrupted;
+        let gaps = left_out(&result);
         let note = incomplete.then(|| {
             format!(
-                "[scopelet capture_complete=false exit_code={code}; saved output may be partial]"
+                "[scopelet capture_complete=false exit_code={code}; saved output may be partial{gaps}]"
             )
         });
-        let stdout: &'static [u8] = result.stdout.leak();
-        let stderr: &'static [u8] = result.stderr.leak();
+        let (stdout, stderr) = marked_streams(result);
         let streams = [(stdout, false), (stderr, true)];
         let written = pass_through_on_panic(streams.to_vec(), note.clone(), code);
         if let Some(key) = session {
@@ -719,8 +746,8 @@ fn execute(cli: Cli) -> Result<i32> {
                 || result.drain_incomplete
                 || result.timed_out
                 || result.interrupted);
-            let stdout: &'static [u8] = result.stdout.leak();
-            let stderr: &'static [u8] = result.stderr.leak();
+            let gaps = left_out(&result);
+            let (stdout, stderr) = marked_streams(result);
             let streams = [(stdout, false), (stderr, true)];
             pass_through_on_panic(streams.to_vec(), None, code);
             // The command ran: whatever fails from here on shows what it
@@ -729,7 +756,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 let mut data = Dataset::default();
                 data.notes.push(format!("command exit_code={code}; stdin closed; stdout and stderr captured independently, interleaving is not reconstructed"));
                 if !whole {
-                    data.incomplete("command interrupted, timed out or output exceeded 32 MiB per stream; saved bytes are partial".into());
+                    data.incomplete(format!("command interrupted, timed out or output exceeded 32 MiB per stream; saved bytes are partial{gaps}"));
                 }
                 // Preserve both streams even if parsing one fails.
                 let stdout_blob = store.put("blob", stdout)?;

@@ -20,12 +20,145 @@ pub struct Captured {
     pub capped: bool,
     /// A pipe stayed open after the command exited, or a pipe read failed.
     pub drain_incomplete: bool,
+    /// What the limit left out of each stream, when it did.
+    pub stdout_gap: Option<Gap>,
+    pub stderr_gap: Option<Gap>,
+}
+
+/// The middle of a stream that printed more than the limit: its first and its
+/// last bytes are kept, since what a command ends with is what became of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    /// Where the bytes were left out: the kept bytes before them.
+    pub at: usize,
+    pub bytes: u64,
+    /// Line ends among them: whole lines, unless the lines are too long.
+    pub lines: u64,
+}
+
+impl Gap {
+    fn size(&self) -> String {
+        format!("{} lines ({} bytes)", self.lines, self.bytes)
+    }
+    /// What was left out of `saved` and after which of its lines, in words.
+    pub fn describe(&self, saved: &[u8]) -> String {
+        let line = memchr::memchr_iter(b'\n', &saved[..self.at]).count();
+        format!("{} left out after line {line}", self.size())
+    }
+    /// `saved` with a line that says what is missing, where it is missing.
+    pub fn mark(&self, mut saved: Vec<u8>) -> Vec<u8> {
+        let start = if self.at == 0 || saved[self.at - 1] == b'\n' {
+            ""
+        } else {
+            "\n"
+        };
+        let line = format!(
+            "{start}[... {} left out here: a capture keeps the first and the last 16 MiB of a stream ...]\n",
+            self.size()
+        );
+        saved.splice(self.at..self.at, line.into_bytes());
+        saved
+    }
 }
 
 #[cfg(unix)]
 struct Drained {
     saved: Vec<u8>,
+    gap: Option<Gap>,
     incomplete: bool,
+}
+
+/// At most `limit` bytes of a stream: its first half, then a ring over the
+/// second half that keeps the latest bytes.
+#[cfg(unix)]
+struct Kept {
+    saved: Vec<u8>,
+    limit: usize,
+    /// The oldest byte of the ring, once the stream passed the limit.
+    oldest: usize,
+    bytes: u64,
+    lines: u64,
+}
+
+#[cfg(unix)]
+impl Kept {
+    fn new(limit: usize) -> Self {
+        Self {
+            saved: Vec::new(),
+            limit,
+            oldest: limit / 2,
+            bytes: 0,
+            lines: 0,
+        }
+    }
+    fn push(&mut self, mut read: &[u8]) {
+        let (fits, rest) = read.split_at(read.len().min(self.limit - self.saved.len()));
+        self.saved.extend_from_slice(fits);
+        read = rest;
+        while !read.is_empty() {
+            let (next, rest) = read.split_at(read.len().min(self.limit - self.oldest));
+            let overwritten = &mut self.saved[self.oldest..self.oldest + next.len()];
+            self.bytes += next.len() as u64;
+            self.lines += memchr::memchr_iter(b'\n', overwritten).count() as u64;
+            overwritten.copy_from_slice(next);
+            self.oldest += next.len();
+            if self.oldest == self.limit {
+                self.oldest = self.limit / 2;
+            }
+            read = rest;
+        }
+    }
+    /// The bytes in order. What was left out is widened to whole lines when
+    /// their ends are near, else to whole characters.
+    fn finish(mut self) -> (Vec<u8>, Option<Gap>) {
+        if self.bytes == 0 {
+            return (self.saved, None);
+        }
+        let half = self.limit / 2;
+        self.saved[half..].rotate_left(self.oldest - half);
+        let reach = (self.limit / 8).clamp(1, 65536);
+        let (head, tail) = self.saved.split_at(half);
+        let near = &head[half.saturating_sub(reach)..];
+        let start = match memchr::memrchr(b'\n', near) {
+            Some(i) => half - near.len() + i + 1,
+            None => half - cut_character(head),
+        };
+        let end = match memchr::memchr(b'\n', &tail[..tail.len().min(reach)]) {
+            Some(i) => half + i + 1,
+            None => {
+                half + tail
+                    .iter()
+                    .take(3)
+                    .take_while(|&&b| b & 0xc0 == 0x80)
+                    .count()
+            }
+        };
+        self.bytes += (end - start) as u64;
+        self.lines += memchr::memchr_iter(b'\n', &self.saved[start..end]).count() as u64;
+        self.saved.drain(start..end);
+        let gap = Gap {
+            at: start,
+            bytes: self.bytes,
+            lines: self.lines,
+        };
+        (self.saved, Some(gap))
+    }
+}
+
+/// Bytes at the end of `head` that begin a character it does not finish.
+#[cfg(unix)]
+fn cut_character(head: &[u8]) -> usize {
+    for back in 1..=head.len().min(4) {
+        let length = match head[head.len() - back] {
+            0x80..=0xbf => continue,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xff => 4,
+            _ => 1,
+        };
+        return if length > back { back } else { 0 };
+    }
+    0
 }
 
 /// Wait until the pipe has bytes, or POLL elapses so cancellation stays responsive.
@@ -44,10 +177,9 @@ fn wait_readable(fd: std::os::fd::RawFd) {
 fn drain(
     mut reader: impl Read + std::os::fd::AsRawFd,
     limit: usize,
-    overflow: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Drained {
-    let mut saved = Vec::new();
+    let mut kept = Kept::new(limit);
     let mut buf = [0; 8192];
     let incomplete = loop {
         if stop.load(Ordering::SeqCst) {
@@ -55,14 +187,8 @@ fn drain(
         }
         match reader.read(&mut buf) {
             Ok(0) => break false,
-            Ok(n) => {
-                let take = n.min(limit.saturating_sub(saved.len()));
-                saved.extend_from_slice(&buf[..take]);
-                // Continue draining excess bytes so a chatty command can still finish.
-                if take < n {
-                    overflow.store(true, Ordering::SeqCst);
-                }
-            }
+            // Excess bytes are drained too, so a chatty command can still finish.
+            Ok(n) => kept.push(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 wait_readable(reader.as_raw_fd())
@@ -70,7 +196,12 @@ fn drain(
             Err(_) => break true,
         }
     };
-    Drained { saved, incomplete }
+    let (saved, gap) = kept.finish();
+    Drained {
+        saved,
+        gap,
+        incomplete,
+    }
 }
 
 #[cfg(unix)]
@@ -137,7 +268,8 @@ fn signal_group(pid: u32, signal: i32) {
     unsafe { libc::kill(-(pid as i32), signal) };
 }
 
-/// Capture at most `limit` bytes per stream. The child receives closed stdin.
+/// Capture at most `limit` bytes per stream, the first and the last of one
+/// that prints more. The child receives closed stdin.
 ///
 /// Supported targets are Unix: nonblocking pipes allow bounded cleanup even if
 /// a detached descendant inherits them. Descendants should not outlive commands
@@ -170,20 +302,19 @@ pub fn capture(
         let _ = child.wait();
         return Err(error);
     }
-    let overflow = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     // Each reader says when its stream ends, which is when a command finishes:
     // the loop below wakes for it instead of finding out up to POLL later.
     let (ended_tx, ended_rx) = std::sync::mpsc::channel::<()>();
-    let (flag, halt, ended) = (overflow.clone(), stop.clone(), ended_tx.clone());
+    let (halt, ended) = (stop.clone(), ended_tx.clone());
     let out = thread::spawn(move || {
-        let drained = drain(stdout, limit, flag, halt);
+        let drained = drain(stdout, limit, halt);
         let _ = ended.send(());
         drained
     });
-    let (flag, halt, ended) = (overflow.clone(), stop.clone(), ended_tx);
+    let (halt, ended) = (stop.clone(), ended_tx);
     let err = thread::spawn(move || {
-        let drained = drain(stderr, limit, flag, halt);
+        let drained = drain(stderr, limit, halt);
         let _ = ended.send(());
         drained
     });
@@ -271,12 +402,14 @@ pub fn capture(
         .join()
         .map_err(|_| anyhow::anyhow!("stderr capture thread panicked"))?;
     Ok(Captured {
+        stdout_gap: stdout.gap,
+        stderr_gap: stderr.gap,
         stdout: stdout.saved,
         stderr: stderr.saved,
         status: status.expect("capture completes only after reaping its child"),
         interrupted,
         timed_out,
-        capped: overflow.load(Ordering::SeqCst),
+        capped: stdout.gap.is_some() || stderr.gap.is_some(),
         drain_incomplete: forced_drain_stop || stdout.incomplete || stderr.incomplete,
     })
 }

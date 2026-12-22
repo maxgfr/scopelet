@@ -64,6 +64,88 @@ fn cap_discards_excess_without_preventing_command_side_effects() {
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "done");
 }
 
+/// The end of an output says what became of the command: past the limit the
+/// first and the last lines are kept, and what is missing is counted.
+#[test]
+fn an_output_past_the_limit_keeps_its_head_and_its_tail() {
+    let script = "i=0; while [ $i -lt 5000 ]; do echo \"line $i é\"; i=$((i+1)); done; echo 'error: the final word'; printf short >&2; exit 3";
+    let raw: String = (0..5000)
+        .map(|i| format!("line {i} é\n"))
+        .chain(["error: the final word\n".into()])
+        .collect();
+    for limit in [1024, 4096, 4097, 8190, 40000] {
+        let result = capture(shell(script), Duration::from_secs(4), limit);
+        assert_eq!(process::exit_code(&result), 3);
+        assert!(result.capped && result.stderr_gap.is_none());
+        assert_eq!(result.stderr, b"short");
+        let gap = result.stdout_gap.unwrap();
+        assert!(result.stdout.len() <= limit && result.stdout.len() > limit - 64);
+        let kept = String::from_utf8(result.stdout.clone()).unwrap();
+        let (head, tail) = kept.split_at(gap.at);
+        assert!(raw.starts_with(head) && raw.ends_with(tail), "{limit}");
+        assert!(head.ends_with('\n') && tail.starts_with("line "));
+        assert!(tail.ends_with("error: the final word\n"));
+        let missing = &raw[head.len()..raw.len() - tail.len()];
+        assert_eq!(gap.bytes as usize, missing.len());
+        assert_eq!(gap.lines as usize, missing.lines().count());
+        let marked = String::from_utf8(gap.mark(result.stdout)).unwrap();
+        let marker = marked.strip_prefix(head).unwrap();
+        let marker = marker.strip_suffix(tail).unwrap();
+        assert_eq!(
+            marker.lines().count(),
+            1,
+            "one line between the two: {marker:?}"
+        );
+        assert!(marker.contains(&format!("{} lines", gap.lines)));
+    }
+    // Exactly the limit is no overflow.
+    let exact = capture(shell("printf 12345678"), Duration::from_secs(2), 8);
+    assert_eq!(exact.stdout, b"12345678");
+    assert!(!exact.capped && exact.stdout_gap.is_none());
+    // One long line is cut between characters.
+    let long = capture(
+        shell("i=0; while [ $i -lt 900 ]; do printf 'aé€'; i=$((i+1)); done"),
+        Duration::from_secs(4),
+        1001,
+    );
+    let gap = long.stdout_gap.unwrap();
+    assert_eq!(gap.lines, 0);
+    assert_eq!(gap.bytes as usize + long.stdout.len(), 900 * 6);
+    assert!(String::from_utf8(long.stdout).is_ok());
+}
+
+/// The same through the command line, at its own limit.
+#[test]
+fn a_run_past_the_capture_limit_still_shows_its_final_error() {
+    let home = tempfile::tempdir().unwrap();
+    let line = "a passing line of the build ".repeat(8);
+    let script = format!(
+        "yes '{line}' | head -n 170000; echo 'error: linking failed at the very end'; exit 7"
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", home.path())
+        .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+        .args(["run", "--auto", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.len() < 5000, "{} bytes", shown.len());
+    assert!(
+        shown.contains("error: linking failed at the very end"),
+        "{shown}"
+    );
+    let note = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        note.contains("capture_complete=false exit_code=7"),
+        "{note}"
+    );
+    assert!(
+        note.contains("; stdout: ") && note.contains(" left out after line "),
+        "{note}"
+    );
+}
+
 #[test]
 fn timeout_allows_term_handler_then_returns_124() {
     let dir = tempfile::tempdir().unwrap();

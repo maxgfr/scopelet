@@ -147,7 +147,9 @@ A capture cap marks output incomplete while the command continues. Parse errors
 return raw references and the original command exit status. stdout/stderr are separate; interleaving is not reconstructed.
 Failed commands present blocks from the end first. Unknown output stays exact
 and paginated; no success is inferred by deleting apparent noise. Original
-capture is capped at 32 MiB per stream and truncation is explicitly reported.
+capture is capped at 32 MiB per stream: past it the first and the last 16 MiB
+are kept, a line marks what is missing between them, and truncation is
+explicitly reported.
 
 ## Compact output and shortcut operations
 

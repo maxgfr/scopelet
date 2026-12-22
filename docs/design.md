@@ -93,9 +93,14 @@ cannot be established from the name. Run cleanup outside active operations.
 Commands use argument vectors rather than shell interpolation, inherit the
 caller's working directory/environment, and execute once. Stdin is closed.
 On Unix, timeout/cancellation terminates the process group. Return codes are
-preserved, with 124/130 for timeout/interruption. Capture overflow discards excess
-bytes while draining the command; its exit status is preserved and completeness
-is false. Parse errors return raw references and the original command exit code. This is not a
+preserved, with 124/130 for timeout/interruption. A stream over the capture limit keeps its
+first and its last 16 MiB, cut at line ends, while the command is drained: what
+it ends with says what became of it, and only the middle is lost. A line of its
+own marks the place in the saved original and in whatever is shown (`[... N lines
+(B bytes) left out here: ...]`, so later line labels are those of the saved
+original), the note that reports the incomplete capture says how many lines and
+bytes are missing from which stream and after which line, the exit status is
+preserved and completeness is false. Parse errors return raw references and the original command exit code. This is not a
 sandbox; use the host agent's permission boundaries. Stdout/stderr retain
 separate originals; their real-time interleaving is not reconstructed. Text capture
 uses adaptive blocks, at most 10,000 per stream, to bound record overhead on
