@@ -6,6 +6,11 @@
 //! what it says is.
 use serde_json::{Number, Value};
 
+/// Longest original rewritten. The copy and its tokens take up to twenty times
+/// the source, and a search must not need more memory than the command whose
+/// output it reads; a longer one is searched as it is written, no more.
+pub(crate) const MAX_SOURCE: usize = 4 << 20;
+
 /// A rewritten document (or one document per line) and, for each of its
 /// tokens in order, where it starts there and in the source.
 #[derive(Default)]
@@ -15,9 +20,10 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
-    /// None when `source` is neither JSON nor lines of JSON.
+    /// None when `source` is neither JSON nor lines of JSON, or is longer than
+    /// `MAX_SOURCE`.
     pub(crate) fn of(source: &str) -> Option<Self> {
-        if !source.trim_start().starts_with(['{', '[']) {
+        if source.len() > MAX_SOURCE || !source.trim_start().starts_with(['{', '[']) {
             return None;
         }
         let mut shown = Self::default();
@@ -117,6 +123,10 @@ impl Reader<'_> {
                     entries.push((key, entry));
                 }
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
+                // Of a repeated key a record has the last value only.
+                entries.reverse();
+                entries.dedup_by(|a, b| a.0 == b.0);
+                entries.reverse();
                 shown.token("{", start);
                 for (i, (_, entry)) in entries.iter().enumerate() {
                     if i > 0 {
@@ -173,6 +183,7 @@ mod tests {
             "[]",
             " {\n \"z\": {\"y\": 2, \"x\": [ [ ], { } ]},\n \"é\": \"a:b,c\"\n}\n",
             r#"[1, 12345678901234567890123, 0.10000000000000001, 1e2]"#,
+            r#"{"b": 1, "a": {"x": 1, "x": [2]}, "b": 2, "c": 3, "b": 1.50}"#,
         ] {
             let value: Value = serde_json::from_str(source).unwrap();
             assert_eq!(Shown::of(source).unwrap().text, value.to_string());
@@ -184,5 +195,9 @@ mod tests {
         let at = lines.text.find("\"c\"").unwrap();
         let source = "{\"b\": 1, \"a\": 2}\nnot json\n".len();
         assert_eq!(lines.source(at..at + 5), (source + 1, source + 6));
+        // One too long to be rewritten in a bounded memory is not.
+        let long = |length: usize| format!("[1{}]", " ".repeat(length - 3));
+        assert_eq!(Shown::of(&long(MAX_SOURCE)).unwrap().text, "[1]");
+        assert!(Shown::of(&long(MAX_SOURCE + 1)).is_none());
     }
 }
