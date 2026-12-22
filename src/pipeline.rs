@@ -19,6 +19,51 @@ pub(crate) fn resolve<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     value.pointer(path).or_else(|| value.get(path))
 }
 
+/// JSON equality with numbers compared by value: `1`, `1.0` and `1e0` are one
+/// number. Digits are compared as written, never through a float, so
+/// 9007199254740993 is not 9007199254740992.
+pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            let (a, b) = (a.to_string(), b.to_string());
+            a == b || decimal(&a).is_some_and(|a| decimal(&b) == Some(a))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+/// A JSON number as its sign, its digits without outer zeros and the power of
+/// ten of the last one; None when the exponent does not fit.
+fn decimal(number: &str) -> Option<(bool, String, i64)> {
+    let (negative, number) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number),
+    };
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{whole}{fraction}");
+    let digits = all.trim_end_matches('0');
+    let zeros = all.len() - digits.len();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let exponent = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?
+        .checked_add(i64::try_from(zeros).ok()?)?;
+    Some((negative, digits.to_owned(), exponent))
+}
+
 fn pointer<'a>(record: &'a Record, path: &str) -> Result<&'a Value> {
     ensure!(
         path.is_empty() || path.starts_with('/'),
@@ -58,7 +103,7 @@ fn transform(records: Vec<Record>, op: &Operation) -> Result<Vec<Record>> {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("filter requires JSON records"))?;
                 // Missing differs from explicit null, as in RFC 6901.
-                if resolve(value, path) == Some(equals) {
+                if resolve(value, path).is_some_and(|v| same_value(v, equals)) {
                     out.push(record);
                 }
             }

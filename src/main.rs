@@ -91,7 +91,12 @@ enum Cmd {
         count: bool,
         #[arg(long, conflicts_with = "spec")]
         filter: Option<String>,
-        #[arg(long, requires = "filter", conflicts_with = "spec")]
+        #[arg(
+            long,
+            requires = "filter",
+            conflicts_with = "spec",
+            allow_negative_numbers = true
+        )]
         equals: Option<String>,
         #[arg(long, conflicts_with = "spec")]
         project: Vec<String>,

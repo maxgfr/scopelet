@@ -51,6 +51,9 @@ Operations execute in array order:
 
 JSON Pointers follow RFC 6901 (`/status`, `/nested/name`, `/a~1b`). Missing is
 distinct from null. Large JSON integers retain their decimal representation.
+`filter` compares numbers by value (`1` equals `1.0` and `1e0`) and exactly at
+any size, never through a float; `group` and `unique` keep numbers written
+differently apart.
 Unique removes duplicate values, not just duplicate references; use it only
 when repeated occurrences are irrelevant to the question. Snapshots retain all
 source data. Never apply it before a frequency count unless that is intended.

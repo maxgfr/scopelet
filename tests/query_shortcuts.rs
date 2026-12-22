@@ -266,3 +266,81 @@ fn flags_that_would_be_ignored_are_rejected() {
         "--top must be at least 1",
     );
 }
+
+#[test]
+fn a_filter_compares_numbers_by_value_at_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let values = [
+        "1",
+        "1.0",
+        "1e0",
+        "10E-1",
+        "2",
+        "\"1\"",
+        "true",
+        "null",
+        "0",
+        "-0",
+        "0.00",
+        "-1",
+        "100",
+        "1e+2",
+        "0.1",
+        "0.10000000000000001",
+        // Neighbours that a 64-bit float reads as one number.
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740993.0",
+        "1e999999999999999999999",
+        "[1.0,{\"a\":2}]",
+        "{\"a\":[1.0],\"b\":2}",
+    ];
+    let rows = |separator: &str| {
+        let rows: Vec<_> = values.iter().map(|v| format!("{{\"v\":{v}}}")).collect();
+        rows.join(separator)
+    };
+    // JSONL is counted as a stream, a JSON array through the pipeline.
+    std::fs::write(dir.path().join("a.jsonl"), rows("\n")).unwrap();
+    std::fs::write(dir.path().join("a.json"), format!("[{}]", rows(","))).unwrap();
+    for (equals, expected) in [
+        ("1", 4),
+        ("1.0", 4),
+        ("0", 3),
+        ("-0.0", 3),
+        ("-1.0", 1),
+        ("100", 2),
+        ("0.1", 1),
+        ("0.10000000000000001", 1),
+        ("9007199254740992", 1),
+        ("9007199254740993", 2),
+        ("1e999999999999999999999", 1),
+        ("1e999999999999999999998", 0),
+        ("\"1\"", 1),
+        ("true", 1),
+        ("null", 1),
+        ("[1,{\"a\":2.0}]", 1),
+        ("{\"b\":2.0,\"a\":[1]}", 1),
+        ("{\"a\":[1]}", 0),
+    ] {
+        for format in ["jsonl", "json"] {
+            let file = dir.path().join(format!("a.{format}"));
+            let args = [
+                "query",
+                "--file",
+                file.to_str().unwrap(),
+                "--format",
+                format,
+            ];
+            let args = [
+                &args[..],
+                &["--filter", "/v", "--equals", equals, "--count"],
+            ]
+            .concat();
+            let output = cli(dir.path(), &args);
+            assert!(output.status.success(), "{output:?}");
+            let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let count = &view["records"][0]["value"]["count"];
+            assert_eq!(count, expected, "--equals {equals} in {format}");
+        }
+    }
+}

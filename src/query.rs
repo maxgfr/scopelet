@@ -80,7 +80,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
         })?;
         if !filters.iter().all(|op| match op {
             Operation::Filter { pointer, equals } => {
-                pipeline::resolve(&value, pointer) == Some(equals)
+                pipeline::resolve(&value, pointer).is_some_and(|v| pipeline::same_value(v, equals))
             }
             _ => unreachable!(),
         }) {
