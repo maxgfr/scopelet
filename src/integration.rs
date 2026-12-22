@@ -907,7 +907,7 @@ fn claude_fields(event: &Value) -> Option<ClaudeResult<'_>> {
 
 /// Claude Code's PostToolUse: replace the text fields of a Bash or Grep
 /// result by their views, keeping every other field as it was.
-fn claude_result(event: &Value) -> Result<Value> {
+fn claude_result(event: &Value, cache: Cache<'_>) -> Result<Value> {
     let Some(result) = claude_fields(event) else {
         return Ok(json!({}));
     };
@@ -926,7 +926,9 @@ fn claude_result(event: &Value) -> Result<Value> {
         .sum();
     let program = crate::commands::program(command);
     let program = program.as_deref();
-    let unchanged = |reason| crate::events::unchanged("claude", program, profile, total, reason);
+    let unchanged = |reason| {
+        crate::events::unchanged(owned_path(cache), "claude", program, profile, total, reason)
+    };
     // Claude can attach persistence metadata before rendering its preview.
     // Replacing stdout here would make that preview truncate our compact
     // view a second time, hiding its final diagnostics and omission footer.
@@ -963,8 +965,13 @@ fn claude_result(event: &Value) -> Result<Value> {
             // Seen before this result: its other stream holding the same
             // bytes is as new to the conversation as this one.
             if before.saw(hash)
-                && let Some(marker) =
-                    compress::repeat_recorded("claude", program, raw.as_bytes(), None, profile)
+                && let Some(marker) = compress::repeat_recorded(
+                    "claude",
+                    program,
+                    raw.as_bytes(),
+                    owned_path(cache),
+                    profile,
+                )
             {
                 output[*field] = json!(String::from_utf8(marker)?);
                 repeated[i] = true;
@@ -1012,7 +1019,7 @@ fn claude_result(event: &Value) -> Result<Value> {
             "claude",
             program,
             raw.as_bytes(),
-            None,
+            owned_path(cache),
             profile,
             None,
             &anchors,
@@ -1049,7 +1056,7 @@ fn anchors(event: &Value, state: Option<&crate::session::State>, command: &str) 
 
 /// Guidance at a session start or a mode change. A compaction or a clear
 /// starts the context over: what it was shown is no longer in it.
-fn context(event: &Value, mode: Preference) -> Result<Value> {
+fn context(event: &Value, mode: Preference, cache: Cache<'_>) -> Result<Value> {
     let name = event["hook_event_name"].as_str().unwrap_or("");
     let Some(key) = context_key(event) else {
         return Ok(json!({}));
@@ -1078,24 +1085,27 @@ fn context(event: &Value, mode: Preference) -> Result<Value> {
     if !announce {
         return Ok(json!({}));
     }
-    Ok(json!({"hookSpecificOutput":{"hookEventName":name,"additionalContext":guidance(mode)}}))
+    Ok(
+        json!({"hookSpecificOutput":{"hookEventName":name,"additionalContext":guidance(mode, cache)}}),
+    )
 }
 /// How to recover what a view leaves out, with the pinned binary, which
 /// works whether or not `scopelet` is on the PATH.
-fn recover_line() -> String {
+fn recover_line(cache: Cache<'_>) -> String {
     let binary = root().map_or_else(
         |_| "scopelet".to_owned(),
         |root| quote(&root.join("bin/scopelet").to_string_lossy()),
     );
-    format!("Recover: {binary} expand ID --find TEXT [--regex] [--ignore-case] (ID or last)")
+    let cache = cache_flag(cache);
+    format!("Recover: {binary} {cache}expand ID --find TEXT [--regex] [--ignore-case] (ID or last)")
 }
 
 /// Asks for less code before any is written: the session-level saving that
 /// response style alone does not bring.
 const REUSE: &str = "Before writing code: reuse existing code, stdlib or installed deps; make the smallest change that passes existing checks.";
 
-fn guidance(mode: Preference) -> String {
-    let recover = recover_line();
+fn guidance(mode: Preference, cache: Cache<'_>) -> String {
+    let recover = recover_line(cache);
     match mode {
         Preference::Default => format!(
             "Scopelet auto: inspect relevant code and checks; keep behavior; verify. Report outcome and checks in 1-3 sentences; more if asked or unsure. {REUSE} {recover}"
@@ -1110,10 +1120,10 @@ fn guidance(mode: Preference) -> String {
 /// What a subagent receives at its start: how to recover evidence, and a
 /// report that its parent reads as input, so no command or raw output is
 /// restated.
-fn subagent_guidance() -> String {
+fn subagent_guidance(cache: Cache<'_>) -> String {
     format!(
         "{} Final report: conclusions with file:line evidence; do not restate commands or raw output.",
-        recover_line()
+        recover_line(cache)
     )
 }
 /// The recognized profile of a command line and the size up to which its
@@ -1125,13 +1135,13 @@ fn limits(command: &str) -> (Option<Profile>, usize) {
 
 /// OpenCode's plugin sends two events: a system-prompt pass (rebuilt on every
 /// model step, so no per-session state) and one bash result to compress.
-fn opencode(event: &Value, mode: Preference) -> Result<Value> {
+fn opencode(event: &Value, mode: Preference, cache: Cache<'_>) -> Result<Value> {
     let name = event["hook_event_name"].as_str().unwrap_or("");
     if mode == Preference::Off {
         return Ok(json!({}));
     }
     if name == "SystemPrompt" {
-        return Ok(json!({"system": guidance(mode)}));
+        return Ok(json!({"system": guidance(mode, cache)}));
     }
     if name != "ToolOutput" || event["tool_name"] != "Bash" {
         return Ok(json!({}));
@@ -1147,6 +1157,7 @@ fn opencode(event: &Value, mode: Preference) -> Result<Value> {
     let program = crate::commands::program(command);
     if raw.len() <= small {
         crate::events::unchanged(
+            owned_path(cache),
             "opencode",
             program.as_deref(),
             profile,
@@ -1164,7 +1175,7 @@ fn opencode(event: &Value, mode: Preference) -> Result<Value> {
         "opencode",
         program.as_deref(),
         raw.as_bytes(),
-        None,
+        owned_path(cache),
         profile,
         None,
         &anchors,
@@ -1174,7 +1185,23 @@ fn opencode(event: &Value, mode: Preference) -> Result<Value> {
     }
     Ok(json!({"output": String::from_utf8(small.into_owned())?}))
 }
-pub fn hook_stdin(agent: Agent) -> Result<Value> {
+/// The cache directory a hook was given, absolute; None for the default.
+type Cache<'a> = Option<&'a Path>;
+
+fn owned_path(cache: Cache<'_>) -> Option<PathBuf> {
+    cache.map(Path::to_owned)
+}
+
+/// The option that makes a command the agent runs use the hook's cache.
+fn cache_flag(cache: Cache<'_>) -> String {
+    cache.map_or(String::new(), |path| {
+        format!("--cache-dir {} ", quote(&path.to_string_lossy()))
+    })
+}
+
+/// Answer one event read from stdin, keeping originals and the journal in
+/// `cache` when it is given.
+pub fn hook_stdin(agent: Agent, cache: Option<PathBuf>) -> Result<Value> {
     ensure!(agent != Agent::All, "hook needs one agent");
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -1187,16 +1214,18 @@ pub fn hook_stdin(agent: Agent) -> Result<Value> {
     if std::env::var_os("SCOPELET_TEST_HOOK_PANIC").is_some() {
         panic!("test panic");
     }
-    hook(agent, &event)
+    // The commands a hook hands to the agent run in another directory.
+    let cache = cache.map(std::path::absolute).transpose()?;
+    hook(agent, &event, cache.as_deref())
 }
-fn hook(agent: Agent, event: &Value) -> Result<Value> {
+fn hook(agent: Agent, event: &Value, cache: Cache<'_>) -> Result<Value> {
     let mode = preference()?;
     if agent == Agent::Opencode {
-        return opencode(event, mode);
+        return opencode(event, mode, cache);
     }
     let name = event["hook_event_name"].as_str().unwrap_or("");
     if matches!(name, "SessionStart" | "UserPromptSubmit") {
-        let mut out = context(event, mode)?;
+        let mut out = context(event, mode, cache)?;
         // Claude Code shows `systemMessage` to the person, not the model.
         if agent == Agent::Claude
             && name == "SessionStart"
@@ -1215,7 +1244,7 @@ fn hook(agent: Agent, event: &Value) -> Result<Value> {
             return Ok(json!({}));
         }
         return Ok(
-            json!({"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":subagent_guidance()}}),
+            json!({"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":subagent_guidance(cache)}}),
         );
     }
     let claude_grep = agent == Agent::Claude && event["tool_name"] == "Grep";
@@ -1241,8 +1270,9 @@ fn hook(agent: Agent, event: &Value) -> Result<Value> {
             format!("--session {} ", crate::session::short(&key))
         });
         let command = format!(
-            "{} run --auto --timeout 3600 {session}--profile {} -- {}",
+            "{} run --auto --timeout 3600 {}{session}--profile {} -- {}",
             quote(&binary.to_string_lossy()),
+            cache_flag(cache),
             profile.name(),
             args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
         );
@@ -1253,13 +1283,13 @@ fn hook(agent: Agent, event: &Value) -> Result<Value> {
         );
     }
     if agent == Agent::Claude && name == "PostToolUse" {
-        let mut out = claude_result(event)?;
-        loop_note(event, name, &mut out);
+        let mut out = claude_result(event, cache)?;
+        loop_note(event, name, cache, &mut out);
         return Ok(out);
     }
     if agent == Agent::Claude && name == "PostToolUseFailure" {
         let mut out = json!({});
-        loop_note(event, name, &mut out);
+        loop_note(event, name, cache, &mut out);
         return Ok(out);
     }
     Ok(json!({}))
@@ -1280,7 +1310,7 @@ fn loop_guard() -> bool {
 /// counts; a call that exited 0 counts only for a build, test or check (its
 /// output piped through `tail`, say). The note mirrors what the agent did and
 /// never stops anything; the output itself is left as `out` already has it.
-fn loop_note(event: &Value, name: &str, out: &mut Value) {
+fn loop_note(event: &Value, name: &str, cache: Cache<'_>, out: &mut Value) {
     if !loop_guard() || event["tool_name"] != "Bash" {
         return;
     }
@@ -1324,7 +1354,7 @@ fn loop_note(event: &Value, name: &str, out: &mut Value) {
     if !note {
         return;
     }
-    crate::events::looped("claude", program.as_deref(), profile);
+    crate::events::looped(owned_path(cache), "claude", program.as_deref(), profile);
     let text = format!(
         "Scopelet: the same failure ({shown}: {label}) appeared {count} times this turn. Re-running will not change it: re-read the failing expectation and test a different hypothesis before editing again."
     );

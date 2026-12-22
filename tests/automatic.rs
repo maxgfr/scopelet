@@ -3009,3 +3009,95 @@ fn a_query_says_when_a_repeated_json_key_dropped_a_value() {
         }
     }
 }
+
+#[test]
+fn a_hook_keeps_its_originals_in_the_cache_directory_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let given = dir.path().join("given cache");
+    let hook = |agent: &str, event: Value| -> Value {
+        let output = cli(dir.path())
+            // Relative: the agent that expands a view may be elsewhere.
+            .current_dir(dir.path())
+            .args(["--cache-dir", "given cache", "hook", agent])
+            .write_stdin(event.to_string())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let raw: String = (0..900).map(|i| format!("unit {i} ready\n")).collect();
+    let bash = |command: &str, name: &str| {
+        json!({"session_id":"s","hook_event_name":name,"tool_name":"Bash","tool_input":{"command":command},
+            "tool_response":{"stdout":raw,"stderr":"","interrupted":false,"isImage":false}})
+    };
+    let shown = |out: &Value| {
+        let stdout = &out["hookSpecificOutput"]["updatedToolOutput"]["stdout"];
+        stdout
+            .as_str()
+            .unwrap_or_else(|| panic!("{out}"))
+            .to_owned()
+    };
+    let expand = |id: &str| {
+        let output = cli(dir.path())
+            .args([
+                "--cache-dir",
+                given.to_str().unwrap(),
+                "expand",
+                id,
+                "--find",
+                "unit 777 ",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // A view, the reference that replaces the same output, OpenCode's view.
+    let view = shown(&hook("claude", bash("./list", "PostToolUse")));
+    assert!(expand(view_id(&view)).contains("unit 777 ready"));
+    let repeat = shown(&hook("claude", bash("./list", "PostToolUse")));
+    assert!(repeat.contains(" repeat: "), "{repeat}");
+    assert!(expand(view_id(&repeat)).contains("unit 777 ready"));
+    let event = json!({"hook_event_name":"ToolOutput","tool_name":"Bash",
+        "tool_input":{"command":"./list"},"tool_response":{"output":raw}});
+    let view = hook("opencode", event);
+    assert!(expand(view_id(view["output"].as_str().unwrap())).contains("unit 777 ready"));
+
+    // What Codex runs instead, and how to recover, name the directory.
+    let flag = format!("--cache-dir '{}'", given.display());
+    let out = hook("codex", bash("cargo test", "PreToolUse"));
+    let command = out["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(command.contains(&flag), "{command}");
+    for name in ["SessionStart", "SubagentStart"] {
+        let out = hook(
+            "claude",
+            json!({"session_id":"s","hook_event_name":name,"source":"startup"}),
+        );
+        let text = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains(&flag), "{text}");
+    }
+    let out = hook("opencode", json!({"hook_event_name":"SystemPrompt"}));
+    assert!(out["system"].as_str().unwrap().contains(&flag), "{out}");
+
+    // Its journal is there too (a small output and a loop note included),
+    // and nothing is written where the environment points.
+    let small = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"true"},
+        "tool_response":{"stdout":"ok","stderr":"","interrupted":false,"isImage":false}});
+    hook("claude", small);
+    let failed = json!({"session_id":"s","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"cargo test"},
+        "error":"Exit code 101\n---- tests::a stdout ----\nthread 'tests::a' panicked at src/a.rs:1:1:\nno\ntest result: FAILED. 0 passed; 1 failed;"});
+    for _ in 0..3 {
+        hook("claude", failed.clone());
+    }
+    let output = cli(dir.path())
+        .args(["--cache-dir", given.to_str().unwrap(), "stats"])
+        .output()
+        .unwrap();
+    let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["pass_through"]["small"], 1, "{stats}");
+    assert_eq!(stats["loop_notes"], 1, "{stats}");
+    assert!(!dir.path().join("cache").exists());
+}

@@ -144,6 +144,7 @@ pub fn record(cache: Option<PathBuf>, mut event: Event) {
 
 /// Journal an output left unchanged before compression was attempted.
 pub fn unchanged(
+    cache: Option<PathBuf>,
     host: &str,
     program: Option<&str>,
     profile: Option<crate::commands::Profile>,
@@ -154,7 +155,7 @@ pub fn unchanged(
         return;
     }
     record(
-        None,
+        cache,
         Event {
             host: host.into(),
             kind: Kind::Compress,
@@ -183,9 +184,14 @@ pub fn expanded(cache: Option<PathBuf>, reference: &str, how: &str) {
 }
 
 /// Journal a loop note given to a host for a program's recurring failure.
-pub fn looped(host: &str, program: Option<&str>, profile: Option<crate::commands::Profile>) {
+pub fn looped(
+    cache: Option<PathBuf>,
+    host: &str,
+    program: Option<&str>,
+    profile: Option<crate::commands::Profile>,
+) {
     record(
-        None,
+        cache,
         Event {
             host: host.into(),
             kind: Kind::Loop,

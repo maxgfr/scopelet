@@ -345,7 +345,8 @@ fn execute(cli: Cli) -> Result<i32> {
                 let _ = writeln!(std::io::stdout(), "{{}}");
                 std::process::exit(0);
             }));
-            let result = integration::hook_stdin(*agent).unwrap_or_else(|_| json!({}));
+            let result = integration::hook_stdin(*agent, cli.cache_dir.clone())
+                .unwrap_or_else(|_| json!({}));
             let _ = print(&result);
             return Ok(0);
         }
