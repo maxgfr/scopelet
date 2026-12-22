@@ -3329,34 +3329,101 @@ fn vitest_failures(lines: &[&str], report: &mut Report) {
     }
 }
 
+/// The subtests of a Go run by their path, one node per `/`-separated part:
+/// a name is read once, however deep it is nested.
+#[derive(Default)]
+struct GoTests<'t> {
+    /// Each test's parent and the first location logged by it or by one of
+    /// its subtests since it last started.
+    nodes: Vec<(u32, Option<String>)>,
+    children: HashMap<(u32, &'t str), u32>,
+}
+
+impl<'t> GoTests<'t> {
+    const ROOT: u32 = u32::MAX;
+    fn node(&mut self, name: &'t str) -> u32 {
+        name.split('/').fold(Self::ROOT, |parent, part| {
+            let next = self.nodes.len() as u32;
+            let node = *self.children.entry((parent, part)).or_insert(next);
+            if node == next {
+                self.nodes.push((parent, None));
+            }
+            node
+        })
+    }
+    /// A location belongs to the test that logged it and to the tests it is
+    /// nested in, unless they have one: a test that has one gave it to them.
+    fn locate(&mut self, mut node: u32, location: &str) {
+        while node != Self::ROOT && self.nodes[node as usize].1.is_none() {
+            self.nodes[node as usize].1 = Some(location.to_owned());
+            node = self.nodes[node as usize].0;
+        }
+    }
+    fn location(&mut self, name: &'t str) -> Option<String> {
+        let node = self.node(name);
+        self.nodes[node as usize].1.clone()
+    }
+}
+
 /// go test: `--- FAIL:`, or a test that panicked, with its log or frame
 /// location. A package's `ok` line says that none of its tests failed.
 fn go_failures(lines: &[&str], report: &mut Report) {
     // Where a Go test failed: its log line (`file_test.go:N:`) or, after a
     // panic, the deepest frame outside the Go toolchain (the crash site).
     let located = |l: &str| {
-        (!l.contains("/src/runtime/") && !l.contains("/src/testing/"))
+        (l.contains(".go:") && !l.contains("/src/runtime/") && !l.contains("/src/testing/"))
             .then(|| GO_LOCATION.captures(l))
             .flatten()
             .map(|c| format!("{}:{}", &c[1], &c[2]))
     };
+    /// What the lines below one lead to: a line with a location, or the
+    /// result line of a test.
+    #[derive(Clone, Copy)]
+    enum Below {
+        Location(usize),
+        Result(usize),
+        End,
+    }
+    let result = |at: usize| -> Option<&str> {
+        let (_, test) = lines[at]
+            .trim_start()
+            .strip_prefix("--- ")?
+            .split_once(": ")?;
+        test.split_whitespace().next()
+    };
     // The lines below a failure, up to the next test's: where a run without
     // `-v` logs it, and where a panic leaves its trace. The result lines of
     // its own subtests are part of its report, so a parent is located by
-    // the subtest that failed, as it is with `-v`.
-    let below = |at: usize, name: &str| {
-        let nested = format!("{name}/");
-        lines[at + 1..]
-            .iter()
-            .take_while(|l| {
-                !l.starts_with("=== ")
-                    && l.trim_start().strip_prefix("--- ").is_none_or(|result| {
-                        result
-                            .split_once(": ")
-                            .is_some_and(|(_, test)| test.starts_with(&nested))
-                    })
-            })
-            .find_map(|l| located(l))
+    // the subtest that failed, as it is with `-v`. Read once from the end,
+    // since each test of a deep nest would read those below it again.
+    let read_below = || -> Vec<Below> {
+        let mut below = vec![Below::End; lines.len()];
+        for i in (0..lines.len().saturating_sub(1)).rev() {
+            let next = lines[i + 1];
+            below[i] = if next.starts_with("=== ") {
+                Below::End
+            } else if next.trim_start().starts_with("--- ") {
+                result(i + 1).map_or(Below::End, |_| Below::Result(i + 1))
+            } else if located(next).is_some() {
+                Below::Location(i + 1)
+            } else {
+                below[i + 1]
+            };
+            // A subtest's own location, known by now, is its parent's.
+            let Some(name) = result(i) else { continue };
+            while let Below::Result(at) = below[i]
+                && let Some(rest) = result(at).and_then(|test| test.strip_prefix(name))
+                && rest.starts_with('/')
+            {
+                below[i] = below[at];
+            }
+        }
+        below
+    };
+    let below: std::cell::LazyCell<Vec<Below>, _> = std::cell::LazyCell::new(read_below);
+    let under = |at: usize| match below[at] {
+        Below::Location(line) => located(lines[line]),
+        _ => None,
     };
     // With `-v`, a test's output is streamed under the `=== RUN`, `=== CONT`
     // or `=== NAME` line that names it, and parallel tests interleave: every
@@ -3364,8 +3431,8 @@ fn go_failures(lines: &[&str], report: &mut Report) {
     // the test named last, and to the tests it is nested in, never to
     // whichever test happened to start above it. One pass, so a run of
     // thousands of tests is not read again for each failure.
-    let mut streaming: Option<&str> = None;
-    let mut first: HashMap<&str, String> = HashMap::default();
+    let mut streaming: Option<u32> = None;
+    let mut tests = GoTests::default();
     let mut package = String::from("go 0");
     let mut packages = 0usize;
     let mut start = None;
@@ -3375,7 +3442,7 @@ fn go_failures(lines: &[&str], report: &mut Report) {
     for (i, line) in lines.iter().enumerate() {
         if let Some(fail) = GO_FAIL.captures(line) {
             let name = fail.get(1).unwrap().as_str();
-            let location = first.get(name).cloned().or_else(|| below(i, name));
+            let location = tests.location(name).or_else(|| under(i));
             let name = name.to_owned();
             named.push((package.clone(), Failure { name, location }));
         } else if GO_PACKAGE.is_match(line) {
@@ -3384,12 +3451,12 @@ fn go_failures(lines: &[&str], report: &mut Report) {
             report.close(std::mem::take(&mut named), passed, run);
             packages += 1;
             package = format!("go {packages}");
-            first = HashMap::default();
+            tests = GoTests::default();
             streaming = None;
             verdict = None;
         } else if let Some(marker) = GO_MARKER.captures(line) {
             let name = marker.get(2).unwrap().as_str();
-            streaming = (&marker[1] != "PAUSE").then_some(name);
+            streaming = (&marker[1] != "PAUSE").then(|| tests.node(name));
             start.get_or_insert(i);
             if &marker[1] == "RUN" {
                 // A test that panicked may have no `--- FAIL` line.
@@ -3397,24 +3464,18 @@ fn go_failures(lines: &[&str], report: &mut Report) {
                     l.starts_with("=== ") || l.starts_with("--- ") || l.starts_with("panic: ")
                 });
                 if next.is_some_and(|l| l.starts_with("panic: ")) {
-                    let location = first.get(name).cloned().or_else(|| below(i, name));
+                    let location = tests.location(name).or_else(|| under(i));
                     let name = name.to_owned();
                     named.push((package.clone(), Failure { name, location }));
                 }
                 // A rerun (`-count`) is located by its own lines.
-                first.remove(name);
+                let node = tests.node(name);
+                tests.nodes[node as usize].1 = None;
             }
         } else if let Some(test) = streaming
             && let Some(location) = located(line)
         {
-            let mut name = test;
-            loop {
-                first.entry(name).or_insert_with(|| location.clone());
-                match name.rsplit_once('/') {
-                    Some((parent, _)) => name = parent,
-                    None => break,
-                }
-            }
+            tests.locate(test, &location);
         } else if matches!(*line, "PASS" | "FAIL") {
             verdict = Some(*line);
         }

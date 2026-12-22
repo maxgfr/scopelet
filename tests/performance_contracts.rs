@@ -70,6 +70,58 @@ fn parallel_go_failures_are_located_in_linear_time() {
     );
 }
 
+/// A location belongs to the test that logged it and to every test it is
+/// nested in. Naming each of those again at each log line cost the depth
+/// squared per line: eight times the time for a run twice as large, minutes
+/// for the one below. A nest that failed read its results again at each level.
+#[test]
+fn deeply_nested_go_tests_are_located_in_linear_time() {
+    let nested = |depth: usize| format!("TestDeep{}", "/a".repeat(depth));
+    let name = nested(4_000);
+    let mut logged = format!("=== RUN   TestDeep\n=== RUN   {name}\n");
+    for i in 0..4_000 {
+        logged.push_str(&format!("    deep_test.go:{}: step {i}\n", i + 1));
+    }
+    logged.push_str(&format!(
+        "--- FAIL: TestDeep (0.00s)\n    --- FAIL: {name} (0.00s)\n"
+    ));
+    let failed: String = (0..900)
+        .map(|depth| {
+            format!(
+                "{}--- FAIL: {} (0.00s)\n",
+                "    ".repeat(depth),
+                nested(depth)
+            )
+        })
+        .collect::<String>()
+        + "        deep_test.go:7: boom\n";
+    for (raw, shown) in [
+        (
+            logged,
+            "\nfailed=2: TestDeep (deep_test.go:1), TestDeep/a/a/",
+        ),
+        (
+            failed,
+            "\nfailed=900: TestDeep (deep_test.go:7), TestDeep/a (deep_test.go:7), TestDeep/a/a (deep_test.go:7), ",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let view = compress::automatic_decision(
+            raw.as_bytes(),
+            Some(dir.path().join("cache")),
+            Some(scopelet::commands::Profile::Tests),
+            None,
+        )
+        .map(|(view, _)| view)
+        .unwrap();
+        let took = started.elapsed();
+        let view = String::from_utf8_lossy(&view[..view.len().min(4096)]);
+        assert!(view.contains(shown), "{view}");
+        assert!(took.as_secs() < 10, "{took:?}");
+    }
+}
+
 #[test]
 fn rejected_compression_never_opens_a_store() {
     let dir = tempfile::tempdir().unwrap();
