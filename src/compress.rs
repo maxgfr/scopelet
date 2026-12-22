@@ -426,10 +426,15 @@ fn automatic_with<'a>(
     };
     let parsed = Parsed::detected(text.to_owned());
     let json_small = bytes.len() <= JSON_SMALL
-        && matches!(
-            &parsed,
-            Parsed::Json(serde_json::Value::Object(_) | serde_json::Value::Array(_))
-        );
+        && match &parsed {
+            Parsed::Json(value) => value.is_object() || value.is_array(),
+            // One that repeats a key is read as text, and is no less whole.
+            Parsed::Text(text) => {
+                text.trim_start().starts_with(['{', '['])
+                    && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+            }
+            Parsed::Jsonl(_) => false,
+        };
     let format = parsed.format();
     let data = Dataset {
         records: parsed.records("input", String::new()),
@@ -2937,12 +2942,15 @@ fn totals_line(text: &str) -> Option<String> {
 /// Budgets reserve what it actually takes.
 struct Frame {
     scan_complete: bool,
+    /// Values of the source that no record has (see `Dataset::repeated_keys`).
+    dropped: usize,
 }
 
 impl Frame {
     fn new(data: &Dataset) -> Self {
         Self {
             scan_complete: data.scan_complete,
+            dropped: data.skipped.get(REPEATED_KEYS).copied().unwrap_or(0),
         }
     }
     /// The widest header a view of `units` units can carry.
@@ -2965,6 +2973,7 @@ impl Frame {
     }
     /// The header with the placeholder ID.
     fn header(&self, omitted: usize, abridged: usize) -> String {
+        let abridged = abridged + self.dropped;
         header(PLACEHOLDER_ID, omitted, abridged, self.scan_complete)
     }
 }

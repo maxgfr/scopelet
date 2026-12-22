@@ -258,9 +258,21 @@ impl Default for Dataset {
     }
 }
 
+/// Reason under which `skipped` counts values a repeated JSON key replaced.
+pub(crate) const REPEATED_KEYS: &str = "repeated_keys";
+
 impl Dataset {
     pub fn skip(&mut self, reason: &str) {
         *self.skipped.entry(reason.into()).or_default() += 1;
+    }
+
+    /// Values that a repeated key replaced when a JSON source was parsed: the
+    /// records cannot show them, so no view of them is complete.
+    pub(crate) fn repeated_keys(&mut self, dropped: usize) {
+        if dropped > 0 {
+            *self.skipped.entry(REPEATED_KEYS.into()).or_default() += dropped;
+            self.incomplete("Some JSON objects repeat a key: records have its last value only. The original has them all (expand BLOB --raw, or --find).".into());
+        }
     }
 
     pub fn incomplete(&mut self, note: String) {

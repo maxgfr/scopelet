@@ -2908,3 +2908,104 @@ fn a_small_json_document_is_never_cut() {
         .0;
     assert!(view.len() <= compress::DEFAULT_BUDGET, "{}", view.len());
 }
+
+/// Parsing keeps the last value of a repeated key. A view made from the
+/// parsed document cannot show the others, so it is made from the text.
+#[test]
+fn a_repeated_json_key_never_loses_a_value_in_a_complete_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = |i: usize| match i {
+        120 => r#"{"id":120,"state":"failed","note":"a \"b\": c","state":"ok"}"#.to_owned(),
+        _ => format!(r#"{{"id":{i},"state":"ok","note":"a \\ : c"}}"#),
+    };
+    let rows: Vec<String> = (0..240).map(row).collect();
+    let array = format!("[\n{}\n]\n", rows.join(",\n"));
+    for raw in [array, rows.join("\n") + "\n"] {
+        let text = String::from_utf8(automatic(raw.as_bytes(), dir.path(), 8192)).unwrap();
+        assert_ne!(text, raw);
+        assert!(!text.starts_with("[scopelet v5 ") || !first(&text).contains("complete"));
+        // The value that parsing drops is what this output is read for.
+        assert!(text.contains(&row(120)), "{text}");
+        let store = Store::open(Some(dir.path().join("cache"))).unwrap();
+        let artifact = store.resolve(view_id(&text)).unwrap();
+        let data = store.dataset(&artifact).unwrap();
+        assert_eq!(data.records[0].text, raw);
+    }
+    // The same rows without a repeated key are a table, as before.
+    let rows: Vec<String> = (0..240).filter(|i| *i != 120).map(row).collect();
+    let raw = rows.join("\n");
+    let text = String::from_utf8(automatic(raw.as_bytes(), dir.path(), 8192)).unwrap();
+    assert!(text.contains("\ntable "), "{text}");
+
+    // A small document is whole or not a view at all, this one included.
+    let small = format!(
+        "{{\n{}\n}}\n",
+        vec!["  \"key\": \"some value\""; 120].join(",\n")
+    );
+    assert!((2049..8192).contains(&small.len()), "{}", small.len());
+    let text = String::from_utf8(automatic(small.as_bytes(), dir.path(), 4096)).unwrap();
+    assert!(
+        text == small || first(&text).ends_with(" complete]"),
+        "{text}"
+    );
+}
+
+/// The first line of a view.
+fn first(text: &str) -> &str {
+    text.lines().next().unwrap()
+}
+
+#[test]
+fn a_query_says_when_a_repeated_json_key_dropped_a_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (once, twice) = (
+        r#"{"a":1,"b":{"c":":"}}"#,
+        r#"{"a":1,"b":{"c":1,"c":2,"c":3}}"#,
+    );
+    let query = |format: &str, text: &str, more: &[&str]| {
+        let file = dir.path().join("rows");
+        fs::write(&file, text).unwrap();
+        let args = [
+            "query",
+            "--file",
+            file.to_str().unwrap(),
+            "--format",
+            format,
+        ];
+        let output = cli(dir.path()).args(args).args(more).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (format, plain, repeated) in [
+        (
+            "jsonl",
+            format!("{once}\n\n{once}"),
+            format!("{once}\n\n{twice}"),
+        ),
+        (
+            "json",
+            format!("[{once},{once}]"),
+            format!("[{once},{twice}]"),
+        ),
+    ] {
+        // A streamed count, and records as they are.
+        for more in [&["--count"][..], &[]] {
+            let compact = [more, &["--output", "compact"]].concat();
+            let view = query(format, &plain, &compact);
+            assert!(first(&view).ends_with(" complete]"), "{view}");
+            let view = query(format, &repeated, &compact);
+            assert!(!first(&view).contains("complete]"), "{view}");
+            assert!(first(&view).contains(" abridged=2;"), "{view}");
+
+            let view: Value = serde_json::from_str(&query(format, &plain, more)).unwrap();
+            assert_eq!(view["scan_complete"], true, "{view}");
+            let view: Value = serde_json::from_str(&query(format, &repeated, more)).unwrap();
+            assert_eq!(view["scan_complete"], false, "{view}");
+            let id = view["artifact"].as_str().unwrap();
+            let args = ["expand", id, "--manifest"];
+            let output = cli(dir.path()).args(args).output().unwrap();
+            let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(manifest["skipped"]["repeated_keys"], 2, "{manifest}");
+        }
+    }
+}

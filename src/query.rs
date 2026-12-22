@@ -68,6 +68,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
     let mut count = 0;
     let mut groups: BTreeMap<String, (Value, usize)> = BTreeMap::new();
     let mut missing = None;
+    let mut members = 0;
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -78,6 +79,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
                 i + 1
             )
         })?;
+        members += sources::members(&value);
         if !filters.iter().all(|op| match op {
             Operation::Filter { pointer, equals } => {
                 pipeline::resolve(&value, pointer).is_some_and(|v| pipeline::same_value(v, equals))
@@ -104,7 +106,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
     if let Some(error) = missing {
         anyhow::bail!(error);
     }
-    Ok(Dataset {
+    let mut data = Dataset {
         examined: 1,
         snapshots: vec![Snapshot {
             source: name.clone(),
@@ -118,5 +120,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
             _ => unreachable!(),
         },
         ..Dataset::default()
-    })
+    };
+    data.repeated_keys(sources::members_written(text) - members);
+    Ok(data)
 }

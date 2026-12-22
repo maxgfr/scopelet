@@ -339,9 +339,45 @@ pub fn ingest(
     });
     let text = String::from_utf8(raw)
         .context("text and JSON sources must be UTF-8; original bytes are saved in cache")?;
+    let written = (format != Format::Text).then(|| members_written(&text));
     let parsed = Parsed::parse(text, format, source)?;
+    if let Some(written) = written {
+        data.repeated_keys(written - parsed.members());
+    }
     data.records.extend(parsed.records(source, blob));
     Ok(())
+}
+
+/// Members of the objects of a valid JSON text, repeated keys included: each
+/// has the only `:` that JSON writes outside a string.
+pub(crate) fn members_written(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let (mut found, mut i) = (0, 0);
+    while let Some(at) = memchr::memchr2(b':', b'"', &bytes[i..]) {
+        i += at + 1;
+        if bytes[i - 1] == b':' {
+            found += 1;
+            continue;
+        }
+        // To the end of the string, over its escaped characters.
+        while let Some(at) = memchr::memchr2(b'"', b'\\', &bytes[i..]) {
+            i += at + 1;
+            if bytes[i - 1] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+    }
+    found
+}
+
+/// Members of the objects of a parsed value: a repeated key counts once.
+pub(crate) fn members(value: &Value) -> usize {
+    match value {
+        Value::Array(values) => values.iter().map(members).sum(),
+        Value::Object(object) => object.len() + object.values().map(members).sum::<usize>(),
+        _ => 0,
+    }
 }
 
 pub(crate) enum Parsed {
@@ -351,7 +387,25 @@ pub(crate) enum Parsed {
 }
 
 impl Parsed {
+    /// The format of an output nobody declared. JSON that repeats a key in an
+    /// object is text: parsing keeps its last value only, and a view of the
+    /// parsed document would leave the others out without saying so.
     pub(crate) fn detected(text: String) -> Self {
+        match Self::json(&text) {
+            Some(parsed) if parsed.members() == members_written(&text) => parsed,
+            _ => Self::Text(text),
+        }
+    }
+
+    fn members(&self) -> usize {
+        match self {
+            Self::Text(_) => 0,
+            Self::Json(value) => members(value),
+            Self::Jsonl(rows) => rows.iter().map(|(_, value)| members(value)).sum(),
+        }
+    }
+
+    fn json(text: &str) -> Option<Self> {
         // A JSON document can only start with one of these bytes after
         // whitespace; anything else is text without paying for a parse.
         let json = text
@@ -364,22 +418,22 @@ impl Parsed {
                 )
             });
         if !json {
-            return Self::Text(text);
+            return None;
         }
-        if let Ok(value) = serde_json::from_str(&text) {
-            return Self::Json(value);
+        if let Ok(value) = serde_json::from_str(text) {
+            return Some(Self::Json(value));
         }
-        if crate::clean::line_count(&text) > 1 {
+        if crate::clean::line_count(text) > 1 {
             let rows: Result<Vec<_>, _> = text
                 .lines()
                 .enumerate()
                 .map(|(i, line)| serde_json::from_str(line).map(|v| (i + 1, v)))
                 .collect();
             if let Ok(rows) = rows {
-                return Self::Jsonl(rows);
+                return Some(Self::Jsonl(rows));
             }
         }
-        Self::Text(text)
+        None
     }
 
     /// The format that parses the same text back into these records.

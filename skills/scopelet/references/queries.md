@@ -36,6 +36,10 @@ Sources: `file` accepts `text` (default), `json` (top-level array = records;
 otherwise one record), or `jsonl`. Malformed JSONL fails the query; it never
 silently drops rows to produce an apparently exact count. UTF-8 is required.
 
+A JSON object that repeats a key has its last value only, as in `jq`; the
+result then has `scan_complete:false` and counts the values left out in
+`skipped.repeated_keys` (`expand --manifest`).
+
 Operations execute in array order:
 
 | Operation | Parameters | Result |

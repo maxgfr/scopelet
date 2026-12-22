@@ -405,7 +405,11 @@ unique prefix and fails, naming the count, when two cached items share it.
 `omitted` counts units left out; `abridged` counts units shown in part: a line
 cut behind `text_truncated`, a `similar=N` group (its members differ from the
 line shown; an exact `repeat=N` hides nothing), or a record shown without some
-of its fields. A view is `complete` only when both are zero. The recovery
+of its fields, and values that a repeated JSON key replaced. A view is
+`complete` only when both are zero. JSON that repeats a key in an object parses
+to its last value alone: an automatic view shows such an output as text, line
+by line, and a query, whose format is declared, counts the others in
+`skipped.repeated_keys` and is not `scan_complete`. The recovery
 syntax is not repeated in every view: the session guidance (`SessionStart`,
 again after a compaction, `SubagentStart`, OpenCode's system prompt) carries
 it. Budgets reserve the widest header the view can emit, at its real size. A
