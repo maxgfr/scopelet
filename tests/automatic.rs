@@ -2012,6 +2012,48 @@ fn session_start_after_compact_or_clear_forgets_shown_outputs() {
         assert_eq!(
             state["seen"] == json!(["0123456789abcdef"]),
             kept,
+/// A session that starts again while another hook has the state is as recent
+/// as one whose start was written at once: a cleanup keeps it.
+#[cfg(unix)]
+#[test]
+fn a_start_taken_in_by_another_hook_keeps_its_session_from_cleanup() {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || json!({"hook_event_name":"SessionStart","session_id":"r1","source":"resume"});
+    hook(dir.path(), "claude", start());
+    let folder = dir.path().join("config/sessions");
+    let state = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    let month = std::time::Duration::from_secs(40 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - month)
+        .unwrap();
+    {
+        let held = fs::File::open(&folder).unwrap();
+        // SAFETY: flock on a valid open descriptor has no memory effects.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        hook(dir.path(), "claude", start());
+    }
+    let other = "another session\n".repeat(400);
+    hook(
+        dir.path(),
+        "claude",
+        bash_result("r2", "make build", &other),
+    );
+    let output = cli(dir.path())
+        .args(["clean", "--older-days", "30"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(state.exists(), "the session just started again");
+}
+
             "{source}"
         );
         assert_eq!(

@@ -486,11 +486,12 @@ fn settle(own: Option<(&str, &Change)>) -> Result<Option<Outcome>> {
         for (_, change) in &taken {
             change.apply(&mut state);
         }
-        let mut started = false;
+        // A start marks the context as recent for cleanup, whoever takes it in.
+        let is_start = |change: &Change| matches!(change, Change::Started { .. });
+        let mut started = taken.iter().any(|(_, change)| is_start(change));
         if let Some((_, change)) = own.filter(|(k, _)| *k == key) {
             outcome = Some(change.apply(&mut state));
-            // A start marks the context as recent for cleanup.
-            started = matches!(change, Change::Started { .. });
+            started |= is_start(change);
         }
         if started || state != before {
             save(&key, &state)?;
