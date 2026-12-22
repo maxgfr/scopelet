@@ -659,6 +659,16 @@ fn clean_command_reports_and_purges_aged_session_markers() {
     }
     age(&sessions.join(&old), 30);
     age(&sessions.join("notes"), 30);
+    // Changes left for a context go at the same age.
+    std::fs::create_dir(sessions.join("pending")).unwrap();
+    let (left, waiting) = (
+        sessions.join(format!("pending/{old}-1-1")),
+        sessions.join(format!("pending/{fresh}-2-1")),
+    );
+    for path in [&left, &waiting] {
+        std::fs::write(path, br#"{"shown":["00112233445566ff"]}"#).unwrap();
+    }
+    age(&left, 30);
     let run = |args: &[&str]| {
         assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("scopelet"))
             .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
@@ -677,6 +687,7 @@ fn clean_command_reports_and_purges_aged_session_markers() {
     }
     assert!(!sessions.join(&old).exists());
     assert!(sessions.join(&fresh).exists() && sessions.join("notes").exists());
+    assert!(!left.exists() && waiting.exists());
 
     let output = run(&["clean", "--max-size", "12X"]);
     assert!(!output.status.success());

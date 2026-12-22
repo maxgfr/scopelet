@@ -615,9 +615,18 @@ section), densest first; `git log -p` keeps head and tail alternation.
 and each subagent separately, by `agent_id`) keeps a private state under
 `<config>/sessions/`: the mode it was told, 16-character hash prefixes of at
 most 512 outputs it was shown (oldest forgotten first), and its prompt anchors.
-A hook reads, changes and writes that state as one step under an advisory
-lock on the directory (waited for 100 ms at most, then done without): hooks
-of one context run side by side when tool calls are made in parallel.
+Hooks of one context run side by side when tool calls are made in parallel, and
+none erases what another remembered: only the hook that has an advisory lock on
+the directory writes a state. One that does not get it (at once when it only
+remembers an output, within 100 ms when its answer depends on the state) leaves
+its change as a file of its own under `<config>/sessions/pending/`, then tries
+the lock once more; a hook looks for such files each time it releases the lock,
+so the last one at work takes them all in. Until then, and when a hook is held
+up or dies, reading a state adds the changes that wait for it, so nothing is
+lost and nothing blocks (the system releases the lock of a dead process). On a
+filesystem without locks the state is written as if the lock were free, and
+hooks that run at the same instant can then erase each other's change. An age
+cleanup also removes the changes of that age.
 A Bash stream or Grep content over 2048 bytes (even a file read) whose hash is
 in that state is replaced by `[scopelet v5 ID repeat: identical to output
 already shown in this conversation (N lines)]`; its original and artifact are

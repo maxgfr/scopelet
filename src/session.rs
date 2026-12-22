@@ -3,7 +3,7 @@
 //! shown in that context and the relevance anchors of its prompts. A
 //! subagent is a context of its own. Nothing here reaches the event journal.
 use crate::{integration::Preference, store::digest};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -88,6 +88,79 @@ impl State {
         }
         let excess = self.anchors.len().saturating_sub(MAX_ANCHORS);
         self.anchors.drain(..excess);
+    }
+}
+
+/// Occurrences of one failure in a turn before the agent is told.
+pub const LOOP_REPEATS: u8 = 3;
+
+/// What a hook changes in a context's state. A value rather than code: a hook
+/// that cannot get at the state leaves it for the one that has it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// Hash prefixes of outputs the context was shown.
+    Shown(Vec<String>),
+    /// The signature of a failure it was reported.
+    Failed(String),
+    /// A session start: what follows a compaction or a clear no longer holds
+    /// what came before, nor, after a clear, the task.
+    Started {
+        mode: Preference,
+        forget_shown: bool,
+        forget_task: bool,
+    },
+    /// A prompt, which opens a new turn, and its terms.
+    Prompted {
+        mode: Preference,
+        anchors: Vec<String>,
+    },
+}
+
+/// What a hook needs to know of the change it made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// The mode is to be announced: a start, or another mode than last time.
+    pub announce: bool,
+    /// How often the failure was reported in this turn.
+    pub failures: u8,
+    /// This occurrence of it is the one to tell the agent about.
+    pub note: bool,
+}
+
+impl Change {
+    fn apply(&self, state: &mut State) -> Outcome {
+        let mut outcome = Outcome::default();
+        match self {
+            Self::Shown(hashes) => hashes.iter().for_each(|hash| state.remember(hash)),
+            Self::Failed(signature) => {
+                outcome.failures = state.failed(signature);
+                outcome.note = outcome.failures >= LOOP_REPEATS && !state.nudged;
+                state.nudged |= outcome.note;
+            }
+            Self::Started {
+                mode,
+                forget_shown,
+                forget_task,
+            } => {
+                if *forget_shown {
+                    state.seen.clear();
+                }
+                if *forget_task {
+                    state.anchors.clear();
+                }
+                state.new_turn();
+                state.mode = Some(*mode);
+                outcome.announce = true;
+            }
+            Self::Prompted { mode, anchors } => {
+                state.new_turn();
+                state.anchor(anchors.clone());
+                outcome.announce = state.mode != Some(*mode);
+                state.mode = Some(*mode);
+            }
+        }
+        outcome
     }
 }
 
@@ -218,9 +291,22 @@ fn folder() -> Result<PathBuf> {
     Ok(crate::integration::root()?.join("sessions"))
 }
 
-/// The state of a context; a missing or unreadable file is a fresh context.
-/// Earlier versions stored the bare mode, which is read as such.
+/// The state of a context, with the changes left for it that are not in its
+/// file yet; a missing or unreadable file is a fresh context.
 pub fn load(key: &str) -> State {
+    // Read before the file: a change that moves there meanwhile is seen twice,
+    // which changes nothing, and never missed.
+    let left = pending(Some(key));
+    let mut state = stored(key);
+    for (_, change) in left {
+        change.apply(&mut state);
+    }
+    state
+}
+
+/// The state in a context's file. Earlier versions stored the bare mode, which
+/// is read as such.
+fn stored(key: &str) -> State {
     let Ok(bytes) = folder().and_then(|f| Ok(fs::read(f.join(key))?)) else {
         return State::default();
     };
@@ -234,56 +320,169 @@ pub fn load(key: &str) -> State {
         .unwrap_or_default()
 }
 
-pub fn save(key: &str, state: &State) -> Result<()> {
+fn save(key: &str, state: &State) -> Result<()> {
     crate::integration::write_atomic(&folder()?.join(key), &serde_json::to_vec(state)?)
 }
 
-/// How long a hook waits for another hook's update before going ahead
-/// without the lock: a hook never blocks on another.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// Where changes wait for the hook that has the lock, one file each, named
+/// `KEY-TIME-PID` so that they sort by context, then in the order they came.
+/// Nothing else is written there.
+pub(crate) const PENDING: &str = "pending";
 
-/// An advisory lock on the sessions directory, released when dropped (or
-/// when its process dies). None when it cannot be had in `LOCK_WAIT`.
+/// The changes left for one context, or for all of them, in order. One that
+/// cannot be read (a later version's) stays where it is.
+fn pending(key: Option<&str>) -> Vec<(PathBuf, Change)> {
+    let Ok(entries) = folder().and_then(|f| Ok(fs::read_dir(f.join(PENDING))?)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.retain(|path| context_of(path).is_some_and(|k| key.is_none_or(|key| k == key)));
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let change = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            Some((path, change))
+        })
+        .collect()
+}
+
+/// The context a waiting change is for, by its file's name.
+fn context_of(path: &std::path::Path) -> Option<&str> {
+    let (key, _) = path.file_name()?.to_str()?.split_once('-')?;
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+/// Leave a change for the hook that has the lock.
+fn leave(key: &str, change: &Change) -> Result<()> {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let name = format!("{key}-{time:020}-{}", std::process::id());
+    crate::integration::write_atomic(
+        &folder()?.join(PENDING).join(name),
+        &serde_json::to_vec(change)?,
+    )
+}
+
+/// How long a hook waits for another one's update when it needs the state to
+/// answer. A hook never blocks on another.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// Rounds in which one hook takes in what others left while it worked: each
+/// takes all there is, so more than a few mean that others are at it too.
+const SETTLE_ROUNDS: usize = 64;
+
+/// The advisory lock on the sessions directory, released when it is dropped or
+/// when its process dies, however it dies.
+enum Lock {
+    Held(Option<fs::File>),
+    /// Another hook has it.
+    Busy,
+}
+
+/// The lock, waited for up to `wait`. A platform or a filesystem without such
+/// locks answers as if it were free.
 #[cfg(unix)]
-fn lock() -> Option<fs::File> {
+fn lock(wait: std::time::Duration) -> Result<Lock> {
     use std::os::fd::AsRawFd;
-    let folder = folder().ok()?;
-    let directory = fs::File::open(&folder).ok()?;
+    let directory = fs::File::open(folder()?).context("open the sessions directory")?;
     let started = std::time::Instant::now();
     loop {
+        // SAFETY: flock on a valid open descriptor has no memory effects.
         if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Some(directory);
+            return Ok(Lock::Held(Some(directory)));
         }
-        // Only a lock another hook holds is worth waiting for: a filesystem
-        // without `flock` answers otherwise, and waiting would only cost
-        // every update the whole delay.
-        let held = std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-        if !held || started.elapsed() >= LOCK_WAIT {
-            return None;
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+            return Ok(Lock::Held(None));
+        }
+        if started.elapsed() >= wait {
+            return Ok(Lock::Busy);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 #[cfg(not(unix))]
-fn lock() -> Option<fs::File> {
-    None
+fn lock(_: std::time::Duration) -> Result<Lock> {
+    Ok(Lock::Held(None))
 }
 
-/// Read a context's state, change it and write it back as one step, and
-/// return what `change` returned. The hooks of one context run side by side
-/// (parallel tool calls, a subagent next to its session): each used to load
-/// the state, work, then save, so one's write erased what another had just
-/// remembered. The state is written only when it changed, or when `always`
-/// asks for it (a session start marks the context as recent for cleanup).
-pub fn update<R>(key: &str, always: bool, change: impl FnOnce(&mut State) -> R) -> Result<R> {
-    let _held = lock();
-    let mut state = load(key);
-    let before = state.clone();
-    let result = change(&mut state);
-    if always || state != before {
-        save(key, &state)?;
+/// Change a context's state as one step, and say what came of it. The hooks
+/// of one context run side by side (parallel tool calls, a subagent next to its
+/// session), and none may erase what another just remembered.
+///
+/// The state's file is only written by the hook that has the lock. One that
+/// does not get it leaves its change in a file of its own, then looks at the
+/// lock once more: whoever has it then looks for such files after releasing it,
+/// so each change is taken in by its author or by a hook still at work, however
+/// long one is held up. Until then, and if that hook dies, `load` reads it
+/// where it is.
+pub fn update(key: &str, change: &Change) -> Result<Outcome> {
+    crate::integration::private_dir(&folder()?.join(PENDING))?;
+    // A hook that only remembers has nothing to wait for.
+    let wait = match change {
+        Change::Shown(_) => std::time::Duration::ZERO,
+        _ => LOCK_WAIT,
+    };
+    let outcome = match lock(wait)? {
+        Lock::Held(_held) => settle(Some((key, change)))?,
+        Lock::Busy => {
+            let outcome = change.apply(&mut load(key));
+            leave(key, change)?;
+            Some(outcome)
+        }
+    };
+    // Changes others left while the lock was held here, or this one's own.
+    for _ in 0..SETTLE_ROUNDS {
+        if pending(None).is_empty() {
+            break;
+        }
+        let Lock::Held(_held) = lock(std::time::Duration::ZERO)? else {
+            break;
+        };
+        settle(None)?;
     }
-    Ok(result)
+    Ok(outcome.unwrap_or_default())
+}
+
+/// Take the changes that wait into the states they are for, then `own`, whose
+/// outcome is returned. For the hook that has the lock.
+fn settle(own: Option<(&str, &Change)>) -> Result<Option<Outcome>> {
+    let mut left = pending(None);
+    let mut outcome = None;
+    while let Some(key) = left
+        .first()
+        .and_then(|(path, _)| context_of(path))
+        .or(own.filter(|_| outcome.is_none()).map(|(key, _)| key))
+        .map(str::to_owned)
+    {
+        let others = left.partition_point(|(path, _)| context_of(path) == Some(&key));
+        let taken: Vec<_> = left.drain(..others).collect();
+        let before = stored(&key);
+        let mut state = before.clone();
+        for (_, change) in &taken {
+            change.apply(&mut state);
+        }
+        let mut started = false;
+        if let Some((_, change)) = own.filter(|(k, _)| *k == key) {
+            outcome = Some(change.apply(&mut state));
+            // A start marks the context as recent for cleanup.
+            started = matches!(change, Change::Started { .. });
+        }
+        if started || state != before {
+            save(&key, &state)?;
+        }
+        // The oldest first: if this process dies here, those that remain are
+        // the last ones, and taking them in again gives the same state (but for
+        // the count of a failure, which may be one too many).
+        for (path, _) in taken {
+            match fs::remove_file(path) {
+                // Removed by a cleanup.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                done => done?,
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 /// The full key of the one context whose key starts with `prefix` (at least

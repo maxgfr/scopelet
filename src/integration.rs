@@ -44,7 +44,7 @@ pub(crate) fn root() -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from(home).join(".config"))
         .join("scopelet"))
 }
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     ensure!(
         !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()),
         "directory is a symlink"
@@ -767,6 +767,21 @@ pub fn clean_sessions(older_days: u64) -> Result<usize> {
             removed += 1;
         }
     }
+    // Changes no hook has taken in since: their context is as old.
+    for entry in fs::read_dir(folder.join(crate::session::PENDING))
+        .into_iter()
+        .flatten()
+    {
+        // One that is gone was taken in meanwhile.
+        let aged = entry.and_then(|entry| {
+            let metadata = entry.metadata()?;
+            let since = now.duration_since(metadata.modified()?).unwrap_or_default();
+            Ok((metadata.is_file() && since >= age).then(|| entry.path()))
+        });
+        if let Ok(Some(path)) = aged {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok(removed)
 }
 
@@ -957,7 +972,7 @@ fn claude_result(event: &Value, cache: Cache<'_>) -> Result<Value> {
     let mut repeated = vec![false; fields.len()];
     let context = context_key(event);
     // What the context had been shown when this result arrived. The outputs
-    // this result shows are added in one locked step at the end, since
+    // this result shows are added in one step at the end, since
     // other hooks of the same context run meanwhile.
     let state = context.as_deref().map(crate::session::load);
     let mut shown: Vec<String> = Vec::new();
@@ -992,11 +1007,7 @@ fn claude_result(event: &Value, cache: Cache<'_>) -> Result<Value> {
         // nothing, and a hook runs on every tool call.
         if let Some(key) = context.as_deref().filter(|_| !shown.is_empty()) {
             // Best effort: a lost write only misses a later repeat.
-            let _ = crate::session::update(key, false, |state| {
-                for hash in &shown {
-                    state.remember(hash);
-                }
-            });
+            let _ = crate::session::update(key, &crate::session::Change::Shown(shown.clone()));
         }
     };
     if !changed
@@ -1069,26 +1080,24 @@ fn context(event: &Value, mode: Preference, cache: Cache<'_>) -> Result<Value> {
         return Ok(json!({}));
     };
     let start = name == "SessionStart";
-    // A start rewrites the file so cleanup sees the context as recent.
-    let announce = crate::session::update(&key, start, |state| {
-        if start && matches!(event["source"].as_str(), Some("compact" | "clear")) {
-            state.seen.clear();
+    let source = event["source"].as_str();
+    let change = if start {
+        crate::session::Change::Started {
+            mode,
+            forget_shown: matches!(source, Some("compact" | "clear")),
+            forget_task: source == Some("clear"),
         }
-        if start && event["source"] == "clear" {
-            state.anchors.clear();
-        }
-        // A prompt, or a context started over, opens a new turn.
-        state.new_turn();
+    } else {
         // Prompt terms stay in this private state, never in the event journal.
-        if name == "UserPromptSubmit"
-            && let Some(prompt) = event["prompt"].as_str()
-        {
-            state.anchor(crate::session::prompt_anchors(prompt));
+        crate::session::Change::Prompted {
+            mode,
+            anchors: event["prompt"]
+                .as_str()
+                .map(crate::session::prompt_anchors)
+                .unwrap_or_default(),
         }
-        let announce = start || state.mode != Some(mode);
-        state.mode = Some(mode);
-        announce
-    })?;
+    };
+    let announce = crate::session::update(&key, &change)?.announce;
     if !announce {
         return Ok(json!({}));
     }
@@ -1310,8 +1319,7 @@ fn hook(agent: Agent, event: &Value, cache: Cache<'_>) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// Occurrences of one failure within a turn that earn a loop note.
-pub const LOOP_REPEATS: u8 = 3;
+pub use crate::session::LOOP_REPEATS;
 
 /// Whether loop notes are given: `SCOPELET_LOOPGUARD=0` turns them off.
 fn loop_guard() -> bool {
@@ -1357,15 +1365,14 @@ fn loop_note(event: &Value, name: &str, cache: Cache<'_>, out: &mut Value) {
     let program = crate::commands::program(command);
     let shown = program.as_deref().unwrap_or("command");
     let signature = digest(format!("{shown}\n{signature}").as_bytes());
-    // Counted in one locked step: two failures reported side by side are
+    // Counted in one step: two failures reported side by side are
     // two, not one. Best effort: a lost write only delays a note.
-    let (count, note) = crate::session::update(&key, false, |state| {
-        let count = state.failed(crate::session::short(&signature));
-        let note = count >= LOOP_REPEATS && !state.nudged;
-        state.nudged |= note;
-        (count, note)
-    })
-    .unwrap_or((0, false));
+    let failed = crate::session::Change::Failed(crate::session::short(&signature).to_owned());
+    let crate::session::Outcome {
+        failures: count,
+        note,
+        ..
+    } = crate::session::update(&key, &failed).unwrap_or_default();
     if !note {
         return;
     }

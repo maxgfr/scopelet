@@ -1867,6 +1867,103 @@ fn concurrent_hooks_of_one_context_all_remember_what_they_showed() {
     }
 }
 
+/// The same before anything created the directory the state is kept in.
+#[test]
+fn the_first_hooks_of_a_fresh_installation_all_remember_what_they_showed() {
+    let dir = tempfile::tempdir().unwrap();
+    const PARALLEL: usize = 16;
+    std::thread::scope(|scope| {
+        for n in 0..PARALLEL {
+            let dir = dir.path();
+            scope.spawn(move || {
+                let log = format!("call {n} compiled\n").repeat(400);
+                hook(dir, "claude", bash_result("fresh", "make build", &log));
+            });
+        }
+    });
+    let state = session_state(dir.path(), "fresh", None).unwrap();
+    assert_eq!(state["seen"].as_array().unwrap().len(), PARALLEL, "{state}");
+}
+
+/// Hooks go on without a hook that is held up with the state, lose nothing,
+/// and need nobody to clean up after one that died with it.
+#[cfg(unix)]
+#[test]
+fn a_hook_held_up_with_the_state_blocks_and_erases_nothing() {
+    use std::io::Read;
+    use std::process::{Command as Process, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let start = json!({"hook_event_name":"SessionStart","session_id":"h1","source":"startup"});
+    hook(dir.path(), "claude", start);
+    let folder = dir.path().join("config/sessions");
+    let mut holder = Process::new("python3")
+        .args([
+            "-c",
+            "import fcntl,os,sys,time\nfcntl.flock(os.open(sys.argv[1],os.O_RDONLY),fcntl.LOCK_EX)\nprint('x',flush=True)\ntime.sleep(600)",
+        ])
+        .arg(&folder)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = [0];
+    holder.stdout.take().unwrap().read_exact(&mut held).unwrap();
+
+    let logs: Vec<String> = (0..6)
+        .map(|n| format!("call {n} compiled\n").repeat(400))
+        .collect();
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for log in &logs {
+            let dir = dir.path();
+            // Two contexts, which the next hook of either takes in.
+            for session in ["h1", "h2"] {
+                scope.spawn(move || {
+                    hook(dir, "claude", bash_result(session, "make build", log));
+                });
+            }
+        }
+    });
+    let failure = "FAILED tests/test_a.py::test_x - assert 1 == 2\n";
+    let notes: Vec<bool> = (0..4)
+        .map(|_| {
+            hook(
+                dir.path(),
+                "claude",
+                bash_result("h1", "python3 -m pytest", failure),
+            )
+            .to_string()
+            .contains("appeared 3 times")
+        })
+        .collect();
+    assert_eq!(notes, [false, false, true, false]);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        began.elapsed()
+    );
+    // Not one is in the file yet, and each is known all the same.
+    let state = session_state(dir.path(), "h1", None).unwrap();
+    assert_eq!(state["seen"], json!([]));
+    for session in ["h1", "h2"] {
+        for log in &logs {
+            let event = bash_result(session, "make build", log);
+            let again = shown(&event, &hook(dir.path(), "claude", event.clone()), "stdout");
+            assert!(again.contains(" repeat: identical"), "{again}");
+        }
+    }
+
+    // SIGKILL: no code of the holder runs, and the lock goes with it.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let last = "one more line\n".repeat(400);
+    hook(dir.path(), "claude", bash_result("h1", "make build", &last));
+    for (session, count) in [("h1", 7), ("h2", 6)] {
+        let state = session_state(dir.path(), session, None).unwrap();
+        assert_eq!(state["seen"].as_array().unwrap().len(), count, "{state}");
+    }
+    assert_eq!(fs::read_dir(folder.join("pending")).unwrap().count(), 0);
+}
+
 /// Each context keeps a private JSON state: the main conversation under its
 /// session, a subagent under its session and agent. A marker written by an
 /// earlier version (the bare mode) still counts as announced.
