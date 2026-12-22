@@ -226,18 +226,20 @@ fn main() {
 
 /// A line on stderr. Unlike `eprintln!`, a stderr nobody reads is no panic.
 fn say(line: &dyn std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = process::interruptible(|| writeln!(std::io::stderr(), "{line}"));
 }
 
 /// Write one of a command's streams where the command wrote it.
 fn emit(bytes: &[u8], stderr: bool) -> std::io::Result<()> {
-    if stderr {
-        std::io::stderr().write_all(bytes)
-    } else {
-        let mut stdout = std::io::stdout();
-        stdout.write_all(bytes)?;
-        stdout.flush()
-    }
+    process::interruptible(|| {
+        if stderr {
+            std::io::stderr().write_all(bytes)
+        } else {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(bytes)?;
+            stdout.flush()
+        }
+    })
 }
 
 /// `emit` for a command that ran, whose status `code` stands. A reader that
@@ -334,11 +336,12 @@ fn parse_size(text: &str) -> Result<u64, String> {
 }
 
 fn print(value: &impl serde::Serialize) -> Result<()> {
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    serde_json::to_writer(&mut lock, value)?;
-    writeln!(lock)?;
-    Ok(())
+    process::interruptible(|| {
+        let mut lock = std::io::stdout().lock();
+        serde_json::to_writer(&mut lock, value)?;
+        writeln!(lock)?;
+        Ok(())
+    })
 }
 
 /// Dataset metadata without records, kept inside the same byte budget as a view.
@@ -699,7 +702,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     &store,
                     request.max_bytes.unwrap_or(compress::DEFAULT_BUDGET),
                 )?;
-                std::io::stdout().write_all(text.as_bytes())?;
+                emit(text.as_bytes(), false)?;
                 return Ok(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     130
                 } else {
@@ -928,7 +931,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     if let Some(note) = &note {
                         say(note);
                     }
-                    std::io::stdout().write_all(&bytes)?;
+                    emit(&bytes, false)?;
                     return Ok(());
                 }
                 if id.starts_with("artifact:") {

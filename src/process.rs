@@ -216,6 +216,19 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
     Ok(())
 }
 
+/// Whether this process is writing its answer, its work done.
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+/// Run `write`, which writes this process's own output: a termination signal
+/// ends the process there (status 130) instead of only being noted, since
+/// a write to a pipe nobody reads returns to no one who would look.
+pub fn interruptible<R>(write: impl FnOnce() -> R) -> R {
+    WRITING.store(true, Ordering::SeqCst);
+    let result = write();
+    WRITING.store(false, Ordering::SeqCst);
+    result
+}
+
 /// Turn SIGINT, SIGTERM and SIGHUP into `cancel`, replacing whatever the
 /// caller left (an ignored SIGHUP under `nohup`, say), so a wrapped command is
 /// stopped and its status reported (130) instead of this process dying first.
@@ -229,7 +242,11 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
 pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
     static CANCEL: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
     extern "C" fn handle(_: libc::c_int) {
-        // An atomic load and an atomic store: async-signal-safe.
+        // Atomic accesses and `_exit`: async-signal-safe.
+        if WRITING.load(Ordering::SeqCst) {
+            // SAFETY: ends the process without running any handler.
+            unsafe { libc::_exit(130) };
+        }
         if let Some(cancel) = CANCEL.get() {
             cancel.store(true, Ordering::SeqCst);
         }

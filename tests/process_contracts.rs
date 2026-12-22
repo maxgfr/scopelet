@@ -397,3 +397,56 @@ fn termination_signals_cancel_a_wrapped_command() {
         );
     }
 }
+
+/// A write to a pipe that stays open and is no longer read never returns: the
+/// signal itself has to end it.
+#[test]
+fn termination_signals_end_a_write_nobody_reads() {
+    use std::io::Read;
+    let home = tempfile::tempdir().unwrap();
+    let raw = home.path().join("raw.bin");
+    // Not UTF-8: written as it is, far more than a pipe holds.
+    std::fs::write(&raw, vec![0xffu8; 4 << 20]).unwrap();
+    for (args, stderr) in [
+        (&["run", "--auto", "--", "cat"][..], false),
+        (&["run", "--auto", "--", "sh", "-c", "cat \"$0\" >&2"], true),
+        (&["compress"], false),
+    ] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_scopelet"));
+            command
+                .env("HOME", home.path())
+                .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+                .args(args)
+                .stdin(std::fs::File::open(&raw).unwrap())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if args.len() > 1 {
+                command.arg(&raw);
+            }
+            let mut child = command.spawn().unwrap();
+            let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+            // The first byte says that the write began; the pipe then fills.
+            let mut byte = [0];
+            if stderr {
+                err.read_exact(&mut byte).unwrap();
+            } else {
+                out.read_exact(&mut byte).unwrap();
+            }
+            thread::sleep(Duration::from_millis(50));
+            unsafe { libc::kill(child.id() as i32, signal) };
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    let _ = child.kill();
+                    panic!("signal {signal} did not end {args:?}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(130), "signal {signal}, {args:?}");
+        }
+    }
+}

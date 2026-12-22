@@ -92,7 +92,9 @@ cannot be established from the name. Run cleanup outside active operations.
 
 Commands use argument vectors rather than shell interpolation, inherit the
 caller's working directory/environment, and execute once. Stdin is closed.
-On Unix, timeout/cancellation terminates the process group. Return codes are
+On Unix, timeout/cancellation terminates the process group. A signal that comes while Scopelet
+writes its own output ends it at once, so a reader that stopped reading without
+leaving never holds it. Return codes are
 preserved, with 124/130 for timeout/interruption. A stream over the capture limit keeps its
 first and its last 16 MiB, cut at line ends, while the command is drained: what
 it ends with says what became of it, and only the middle is lost. A line of its
