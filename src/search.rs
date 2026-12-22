@@ -75,26 +75,20 @@ impl Search {
             |set| set.is_match(text),
         )
     }
-    /// Whether a pattern matches this line. Behind its terminator there is
-    /// room for an empty match (`^$` after `\n`) which is not in the line.
+    /// Whether a pattern matches this line.
     fn line(&self, line: &str) -> bool {
-        let body = crate::clean::body(line).len();
-        self.any(line)
-            && (!self.empty
-                || self
-                    .patterns
-                    .iter()
-                    .any(|p| p.find_iter(line).any(|m| m.start() <= body)))
+        self.any(line) && (!self.empty || self.patterns.iter().any(|p| found(p, line)))
     }
-    /// Whether a record with this searchable content is kept.
+    /// Whether a record with this searchable content is kept: for a text,
+    /// exactly when `apply` finds something in it.
     pub(crate) fn matches(&self, content: &str) -> bool {
         if self.all {
             self.set.as_ref().map_or_else(
                 || self.patterns.iter().all(|p| p.is_match(content)),
                 |set| set.matches(content).len() == self.patterns.len(),
-            )
+            ) && (!self.empty || self.patterns.iter().all(|p| found(p, content)))
         } else {
-            self.any(content)
+            self.line(content)
         }
     }
 
@@ -138,10 +132,8 @@ impl Search {
                 }
             }
             if spans.is_empty() {
-                // Blank lines matched together (`\n\n`) are in the text; an
-                // empty match behind its last line is not.
-                let found = |p: &Regex| p.find_iter(&text).any(|m| m.start() < text.len());
-                if self.patterns.iter().any(found) {
+                // Blank lines matched together (`\n\n`) are in the text.
+                if self.patterns.iter().any(|p| found(p, &text)) {
                     r.text = text;
                     out.push(r);
                 }
@@ -216,6 +208,20 @@ fn windows(record: &Record, lines: &[&str], spans: Vec<(usize, usize)>) -> Vec<R
             ..head.clone()
         })
         .collect()
+}
+
+/// Whether a pattern matches something in the lines of `text`, one or many. An
+/// empty match counts where a line has room for it: not inside a line's
+/// terminator, nor behind the last one, where no line follows (`^$` in
+/// `alpha\n`).
+fn found(pattern: &Regex, text: &str) -> bool {
+    let bytes = text.as_bytes();
+    pattern.find_iter(text).any(|m| {
+        let at = m.start();
+        let behind = at == bytes.len() && (at == 0 || bytes[at - 1] == b'\n');
+        let inside = at > 0 && bytes[at - 1] == b'\r' && bytes.get(at) == Some(&b'\n');
+        !m.is_empty() || !behind && !inside
+    })
 }
 
 /// Whether a match needs more than one line. Blank lines are matched one by

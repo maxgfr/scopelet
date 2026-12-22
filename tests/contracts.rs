@@ -905,3 +905,52 @@ fn a_run_that_prints_json_cut_inside_an_escape_says_so() {
         assert!(error.contains("JSON"), "{error}");
     }
 }
+
+/// A repository search keeps the originals of the files it found something
+/// in. Behind the last newline there is no line for `^$` to match.
+#[test]
+fn a_search_for_empty_lines_stores_only_files_that_have_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("full.txt"), "alpha\n").unwrap();
+    fs::write(project.join("crlf.txt"), "alpha\r\n").unwrap();
+    fs::write(project.join("nothing.txt"), "").unwrap();
+    let search = |find: &[&str]| {
+        let mut args = vec!["query", "--repo", ".", "--regex", "--context", "0"];
+        args.extend(find);
+        let output = in_project(dir.path(), &args);
+        assert!(output.status.success(), "{output:?}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let blobs = fs::read_dir(dir.path().join("cache/blobs"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().len() == 64)
+            .count();
+        (view["records"].as_array().unwrap().len(), blobs)
+    };
+    assert_eq!(search(&["--find", "^$"]), (0, 0));
+    assert_eq!(search(&["--find", "^$", "--find", "beta"]), (0, 0));
+    fs::write(project.join("gap.txt"), "alpha\n\nbeta\n").unwrap();
+    assert_eq!(search(&["--find", "^$"]), (1, 1));
+}
+
+/// A file must hold every pattern of an `all` search, on lines of its own.
+#[test]
+fn a_search_for_all_patterns_does_not_count_the_place_behind_the_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().join("cache"))).unwrap();
+    for (text, found) in [("alpha\n", 0), ("alpha\r\n", 0), ("alpha\n\n", 1)] {
+        let mut data = Dataset::default();
+        let raw = text.as_bytes().to_vec();
+        sources::ingest(&mut data, &store, "f", raw, None, Format::Text).unwrap();
+        let operation = Operation::Search {
+            patterns: vec!["alpha".into(), "^$".into()],
+            all: true,
+            regex: true,
+            ignore_case: false,
+            context: 0,
+        };
+        pipeline::apply(&mut data, &[operation]).unwrap();
+        assert_eq!(data.records.len(), found, "{text:?}");
+    }
+}
