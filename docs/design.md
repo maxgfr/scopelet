@@ -518,7 +518,9 @@ lockfile (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
 `poetry.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`, `composer.lock`) or a
 minified or map file (`*.min.js`, `*.min.css`, `*.map`) becomes one line,
 `a-b file=PATH changed=+A/-D omitted`; its lines lose change protection and
-count as omitted. In a diff of several files with no commit headers, each tier
+count as omitted. A hunk holds the lines its `@@` header announces: what follows
+them, whatever its indentation, was printed by another command and is neither
+part of the diff nor hidden with a lockfile's. In a diff of several files with no commit headers, each tier
 fills in order of the files' change density (changed lines per line of their
 section), densest first; `git log -p` keeps head and tail alternation.
 
