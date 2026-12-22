@@ -215,8 +215,24 @@ enum Output {
 }
 
 fn main() {
-    match execute(Cli::parse()) {
-        Ok(code) => std::process::exit(code),
+    let cli = Cli::parse();
+    // What stores evidence also keeps the store from growing for ever, once
+    // its answer is written. A hook does so at a session start only: its host
+    // waits for it.
+    let cache = matches!(
+        cli.command,
+        Cmd::Compress { .. } | Cmd::Query { .. } | Cmd::Run { .. } | Cmd::Expand { .. }
+    )
+    .then(|| cli.cache_dir.clone());
+    match execute(cli) {
+        Ok(code) => {
+            if let Some(cache) = cache {
+                // Everything is written: a panic must not write it again.
+                std::panic::set_hook(Box::new(move |_| std::process::exit(code)));
+                process::interruptible(|| integration::clean_automatically(cache));
+            }
+            std::process::exit(code)
+        }
         Err(error) => {
             say(&json!({"error":format!("{error:#}")}));
             std::process::exit(2);

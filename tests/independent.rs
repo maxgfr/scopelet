@@ -583,6 +583,71 @@ fn clean_max_size_evicts_least_recently_used_but_never_recent_items() {
     assert!(store.get(&recent_blob).is_ok());
 }
 
+/// The cache no longer grows for ever, and nothing a recent view names goes.
+#[test]
+fn a_cache_is_cleaned_by_itself_once_a_day_and_keeps_what_recent_views_name() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(Some(dir.path().join("cache"))).unwrap();
+    let sessions = dir.path().join("config/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let marker = sessions.join("a".repeat(64));
+    std::fs::write(&marker, b"\"default\"").unwrap();
+    age(&marker, 40);
+    let (old, old_blob) = stored(&store, "old evidence\n");
+    let (recent, shared) = stored(&store, "evidence of a recent view\n");
+    let orphan = store.put("blob", b"unreferenced but recent\n").unwrap();
+    for id in [&old, &old_blob, &shared] {
+        age(&item(&store, id), 40);
+    }
+    age(&item(&store, &recent), 10);
+    let compress = |switch: &str| {
+        let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("scopelet"))
+            .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+            .env("SCOPELET_CACHE_DIR", &store.root)
+            .env("SCOPELET_AUTO_CLEAN", switch)
+            .arg("compress")
+            .write_stdin("small\n")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"small\n");
+    };
+    let stamp = store.root.join("last-clean");
+    // Turned off, then seen for the first time, then seen today already.
+    compress("0");
+    assert!(!stamp.exists());
+    compress("");
+    assert!(stamp.exists());
+    compress("");
+    assert!(store.get(&old).is_ok() && store.get(&old_blob).is_ok());
+
+    age(&stamp, 2);
+    compress("");
+    assert!(store.get(&old).is_err() && store.get(&old_blob).is_err());
+    assert!(store.dataset(&recent).is_ok(), "used ten days ago");
+    assert!(store.get(&shared).is_ok(), "named by a kept artifact");
+    assert!(store.get(&orphan).is_ok());
+    assert!(!marker.exists());
+    let report: Value = serde_json::from_slice(&std::fs::read(&stamp).unwrap()).unwrap();
+    assert_eq!(report["removed_items"], 2, "{report}");
+
+    // Over the size limit, what was not used for a week goes, no more.
+    let large = |name: char, days: u64| {
+        let path = store.root.join("blobs").join(name.to_string().repeat(64));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(3 << 30).unwrap();
+        drop(file);
+        age(&path, days);
+        path
+    };
+    let (unused, used) = (large('b', 8), large('c', 6));
+    age(&stamp, 2);
+    compress("");
+    assert!(!unused.exists() && used.exists());
+    assert!(store.get(&shared).is_err(), "its artifact was evicted too");
+    std::fs::remove_file(used).unwrap();
+}
+
 #[test]
 fn clean_command_reports_and_purges_aged_session_markers() {
     let dir = tempdir().unwrap();

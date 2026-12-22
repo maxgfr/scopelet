@@ -243,6 +243,28 @@ fn publish(
     Ok(())
 }
 
+/// Automatic cleanup: how often a cache is looked at, how long an item stays
+/// unused before it goes, and past which size one goes sooner, unused for a
+/// week at least. An item in use (a view just written, an evidence expanded)
+/// is never old, and an original stays as long as any artifact that names it.
+const AUTO_EVERY: Duration = Duration::from_secs(86400);
+pub const AUTO_DAYS: u64 = 30;
+pub const AUTO_SIZE: u64 = 2 << 30;
+const AUTO_SPARE: Duration = Duration::from_secs(7 * 86400);
+/// Time an automatic cleanup may take; what is left waits for the next one.
+const AUTO_TIME: Duration = Duration::from_secs(1);
+/// Its last pass: the modification time says when, the text what it removed.
+const LAST_CLEAN: &str = "last-clean";
+
+/// What a cleanup removes, and how far it goes.
+struct Limits {
+    age: Duration,
+    max_size: Option<u64>,
+    /// Items modified this recently are never evicted for the size.
+    spare: Duration,
+    deadline: Option<std::time::Instant>,
+}
+
 /// Where the latest automatic view of each conversation is recorded, one file
 /// per short context key, and the file of those of no known conversation.
 const LAST_RUNS: &str = "last-runs";
@@ -710,11 +732,77 @@ impl Store {
     /// size eviction only removes an original once no surviving artifact
     /// names it.
     pub fn clean_with(&self, older_days: u64, max_size: Option<u64>) -> Result<CleanReport> {
-        let age = Duration::from_secs(older_days.saturating_mul(86400));
+        self.sweep(&Limits {
+            age: Duration::from_secs(older_days.saturating_mul(86400)),
+            max_size,
+            spare: Duration::from_secs(3600),
+            deadline: None,
+        })
+    }
+
+    /// The cleanup nobody has to ask for, at most once a day: items unused for
+    /// `AUTO_DAYS` and, in a cache over `AUTO_SIZE`, the least recently used
+    /// ones down to that size, unused for a week at least. None when it is not
+    /// due, when `SCOPELET_AUTO_CLEAN=0`, or when the cache does not exist or
+    /// cannot be written. A cache seen for the first time is left alone for a
+    /// day, so an upgrade never starts by removing anything.
+    pub fn clean_automatically(path: Option<PathBuf>) -> Option<CleanReport> {
+        if std::env::var_os("SCOPELET_AUTO_CLEAN").is_some_and(|value| value == "0") {
+            return None;
+        }
+        let store = Self {
+            root: cache_root(path),
+        };
+        if !store.root.join("artifacts").is_dir() || !store.root.join("blobs").is_dir() {
+            return None;
+        }
+        let stamp = store.root.join(LAST_CLEAN);
+        let now = SystemTime::now();
+        let Ok(last) = fs::symlink_metadata(&stamp) else {
+            fs::File::create_new(&stamp).ok()?;
+            return None;
+        };
+        // A date ahead of the clock is no reason never to clean again.
+        let since = last.modified().ok()?.elapsed().unwrap_or(AUTO_EVERY);
+        if !last.is_file() || since < AUTO_EVERY {
+            return None;
+        }
+        // Marked first: parallel processes find it done.
+        fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .and_then(|file| file.set_modified(now))
+            .ok()?;
+        let report = store
+            .sweep(&Limits {
+                age: Duration::from_secs(AUTO_DAYS * 86400),
+                max_size: Some(AUTO_SIZE),
+                spare: AUTO_SPARE,
+                deadline: Some(std::time::Instant::now() + AUTO_TIME),
+            })
+            .ok()?;
+        let _ = fs::write(&stamp, serde_json::to_vec(&report).ok()?);
+        Some(report)
+    }
+
+    fn sweep(&self, limits: &Limits) -> Result<CleanReport> {
+        let Limits { age, max_size, .. } = *limits;
+        let late = || {
+            limits
+                .deadline
+                .is_some_and(|at| std::time::Instant::now() >= at)
+        };
         let now = SystemTime::now();
         let aged = |modified: SystemTime| now.duration_since(modified).unwrap_or_default() >= age;
         let mut report = CleanReport::default();
         let remove = |path: &Path, bytes: u64, report: &mut CleanReport| -> Result<()> {
+            // Another process may have used it since it was listed, or have
+            // removed it.
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.modified()? > now => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                _ => {}
+            }
             fs::remove_file(path)?;
             report.removed_items += 1;
             report.removed_bytes += bytes;
@@ -741,8 +829,8 @@ impl Store {
                 continue;
             }
             let bytes = match read_bounded(&item.path(), MAX_STORE_FILE) {
-                Ok(bytes) => bytes,
-                Err(_) => {
+                Ok(bytes) if !late() => bytes,
+                _ => {
                     originals_known = false;
                     report.kept_bytes += metadata.len();
                     continue;
@@ -823,9 +911,8 @@ impl Store {
             // Least recently used first. An original still named by a kept
             // artifact waits until that artifact goes.
             kept.sort_by_key(|k| k.modified);
-            let recent = |k: &Kept| {
-                now.duration_since(k.modified).unwrap_or_default() < Duration::from_secs(3600)
-            };
+            let recent =
+                |k: &Kept| now.duration_since(k.modified).unwrap_or_default() < limits.spare;
             let blob_id = |k: &Kept| {
                 k.path
                     .parent()

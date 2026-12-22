@@ -734,6 +734,13 @@ fn small_file_read(args: &[String], small: usize, event: &Value) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= small as u64)
 }
 
+/// `Store::clean_automatically`, with the per-session markers of that age.
+pub fn clean_automatically(cache: Option<PathBuf>) {
+    if crate::store::Store::clean_automatically(cache).is_some() {
+        let _ = clean_sessions(crate::store::AUTO_DAYS);
+    }
+}
+
 /// Remove per-session context markers older than `older_days`; how many.
 pub fn clean_sessions(older_days: u64) -> Result<usize> {
     let folder = root()?.join("sessions");
@@ -1231,6 +1238,9 @@ fn hook(agent: Agent, event: &Value, cache: Cache<'_>) -> Result<Value> {
     let name = event["hook_event_name"].as_str().unwrap_or("");
     if matches!(name, "SessionStart" | "UserPromptSubmit") {
         let mut out = context(event, mode, cache)?;
+        if name == "SessionStart" {
+            clean_automatically(owned_path(cache));
+        }
         // Claude Code shows `systemMessage` to the person, not the model.
         if agent == Agent::Claude
             && name == "SessionStart"

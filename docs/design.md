@@ -74,8 +74,16 @@ Limits: requests 1 MiB, 32 operations, each file 32 MiB, repository scan 20000
 files/128 MiB, stored item 256 MiB, command capture 32 MiB per stream, default
 command timeout 120 seconds (maximum 3600). New store directories are private on
 Unix; existing directory permissions are preserved; writes are atomic (a synced temporary renamed into place, data flushed to the device without forcing a full disk cache flush) and content hashes are checked on reads, so an interrupted write yields a missing or rejected item, never a wrong one. Publishing bytes that are already stored reuses the existing item after comparing it with them; one that differs, at any length, is damaged and is replaced by a rename. Storage subdirectories get local `.ignore` and `.gitignore` markers so ordinary searches and Git staging do not re-ingest saved evidence. Existing markers and read-only caches are preserved; marker creation is skipped when permissions forbid it; explicit no-ignore searches can still include the cache. Storage grows
-with distinct observations until explicit cleanup; no silent eviction expires
-active references. Cleanup retains blobs referenced by surviving artifacts, and
+with distinct observations until a cleanup. One runs by itself at most once a day,
+after the answer of a command that stores or reads evidence, or at a session
+start: it removes what was unused for 30 days and, in a cache over 2 GiB, the least
+recently used items down to that size, never one used within a week. Writing,
+expanding or paging an item uses it, and an original stays as long as an
+artifact that names it, so no reference a recent view shows expires. It stops
+after a second (originals then stay, since the artifacts not read may name
+them), leaves a cache it sees for the first time alone for a day, and writes what
+it removed in `<cache>/last-clean`, whose date is the last pass;
+`SCOPELET_AUTO_CLEAN=0` turns it off. Every cleanup retains blobs referenced by surviving artifacts, and
 paging an artifact does not store it again. It reports the items and bytes it
 removed, the bytes it kept and the corrupt artifacts it found. A surviving
 artifact whose bytes no longer match its name is removed as corrupt; one that
@@ -88,7 +96,9 @@ older than the age limit. Only content-hash-named files are
 cache items: cleanup leaves anything else in the directory alone, apart from its
 aged temporaries in the reserved `.scopelet-write-` namespace (12 alphanumeric
 suffix characters). Legacy `.tmp*` files are left alone because their owner
-cannot be established from the name. Run cleanup outside active operations.
+cannot be established from the name. An item used after a cleanup listed it is
+kept. Run an explicit cleanup outside active operations: its age limit can be
+shorter than the time a view stays in use.
 
 Commands use argument vectors rather than shell interpolation, inherit the
 caller's working directory/environment, and execute once. Stdin is closed.

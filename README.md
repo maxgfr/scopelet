@@ -376,7 +376,8 @@ compressions, bytes saved, why outputs passed through, repeats, loop notes, whic
 were compressed without a profile, and per profile how often a view was
 expanded and how, flagging a profile whose views are expanded too often
 (`SCOPELET_EVENTS=0` turns it off). It names a program by its bare name only,
-never its arguments.
+never its arguments. Once a day the cache drops what was unused for 30 days
+(`SCOPELET_AUTO_CLEAN=0` turns that off).
 
 Inside a view, Scopelet reads each line the way a terminal would, dropping
 colour codes and keeping only the final state of a progress bar. Then:
