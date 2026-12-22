@@ -409,7 +409,10 @@ fn last_belongs_to_the_session_that_asks() {
         assert_eq!(found["total_records"], 1, "{found}");
         let note = found["notes"][0].as_str().unwrap();
         assert!(note.contains(program), "{note}");
-        assert!(note.contains(", of this session."), "{note}");
+        assert!(
+            note.contains(", of this session, its subagents included."),
+            "{note}"
+        );
         let manifest = find(session, &["--manifest"]);
         assert_eq!(manifest["notes"][0].as_str().unwrap()[..20], note[..20]);
     }

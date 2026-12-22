@@ -361,7 +361,9 @@ the one its hook event or `run --session` names, and those whose id the host
 puts in the environment of its commands (`CLAUDE_CODE_SESSION_ID`,
 `CODEX_THREAD_ID`, `CODEX_SESSION_ID`). `KEY` is the first 16 hex characters of
 the id's hash, or `none`. `last` is then the latest view of the conversation that
-asks; when that is unknown, or has recorded none, it is the latest of the cache.
+asks, its subagents included: a host gives the commands of a subagent the id of
+its session and no other, so nothing tells whose of them asks, and a view is
+named by its own ID where several work at once. When the conversation is unknown, or has recorded none, it is the latest of the cache.
 Since that one may be a parallel session's, every answer about `last` starts its
 `notes` (stderr with `--raw`) with the run it read, its program and age, and
 whether it is of this session: an empty search of another run never looks like a

@@ -317,6 +317,15 @@ fn run_name(name: &str) -> bool {
             && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Write a record of `folder`, created with the first one. Another process may
+/// create it first, which is as good.
+fn record_in(folder: &Path, key: &str, write: impl Fn(PathBuf) -> Result<()>) {
+    if write(folder.join(key)).is_err() {
+        let _ = fs::create_dir(folder);
+        let _ = write(folder.join(key));
+    }
+}
+
 fn read_run(path: &Path) -> Option<LastRun> {
     serde_json::from_slice(&read_bounded(path, 4096).ok()?).ok()
 }
@@ -357,7 +366,7 @@ impl Last {
             (_, s) => format!(", {} h ago", s / 3600),
         };
         let whose = match self.whose {
-            Whose::Session => "of this session",
+            Whose::Session => "of this session, its subagents included",
             Whose::Other => "NOT of this session, which has recorded none",
             Whose::Unknown => "of an unknown session: a parallel one may have recorded it",
         };
@@ -654,9 +663,7 @@ impl Store {
             keys.push(NO_SESSION.to_owned());
         }
         for key in keys {
-            if write(folder.join(&key), &bytes).is_err() && fs::create_dir(&folder).is_ok() {
-                let _ = write(folder.join(&key), &bytes);
-            }
+            record_in(&folder, &key, |path| write(path, &bytes));
         }
     }
 
@@ -1079,5 +1086,28 @@ impl Kept {
             bytes: metadata.len(),
             blobs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of two processes that record their first view at once, one creates the
+    /// folder: the other's record is written as well.
+    #[test]
+    fn a_record_is_kept_when_another_process_creates_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(LAST_RUNS);
+        let first = std::cell::Cell::new(true);
+        record_in(&folder, "none", |path| {
+            let written = fs::write(path, b"{}");
+            if first.replace(false) {
+                assert!(written.is_err());
+                fs::create_dir(&folder).unwrap();
+            }
+            Ok(written?)
+        });
+        assert_eq!(fs::read(folder.join("none")).unwrap(), b"{}");
     }
 }

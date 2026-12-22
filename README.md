@@ -301,8 +301,8 @@ scopelet expand blob:HASH --start 240 --end 260
 scopelet expand blob:HASH --raw > original.log
 ```
 
-`last` is the latest automatic view of this session (of the cache when the
-host names no session: the first note says which run it is); any unique prefix of 8 hex characters or
+`last` is the latest automatic view of this session, its subagents included (of
+the cache when the host names no session: the first note says which run it is); any unique prefix of 8 hex characters or
 more names an artifact or original. A large original comes back a page of
 lines at a time, with `next_start` for the next one. Artifact IDs hash the
 complete dataset and blob IDs hash the original bytes, so recovery is
