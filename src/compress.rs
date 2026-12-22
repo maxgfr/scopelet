@@ -2784,6 +2784,15 @@ fn fill(
     let mut selected = select_tiers(units, &plan, available, available);
     let mut body = String::new();
     render(units, &selected, totals, bare, &mut body);
+    // A block of short lines can cost more than their labels did: select for
+    // what is left without the excess until the body fits.
+    let mut room = available;
+    while body.len() > available && !selected.is_empty() {
+        room = room.saturating_sub(body.len() - available);
+        selected = select_tiers(units, &plan, room, available);
+        body.clear();
+        render(units, &selected, totals, bare, &mut body);
+    }
     // Range blocks cost less than the per-line labels selection counted.
     // Spend that slack on more evidence, re-measuring the rendered bytes
     // each time and keeping only a pass that still fits the budget.

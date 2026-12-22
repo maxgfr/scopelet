@@ -917,6 +917,41 @@ fn a_flood_of_one_phrase_never_crowds_out_an_explicit_error() {
     assert!(text.contains("undeclared identifier 'tok'"), "{text}");
 }
 
+/// A block's `file=PATH more=N` can cost more than the short paths it takes
+/// off its lines: the view was then over its budget, and given up.
+#[test]
+fn a_search_over_many_short_paths_still_fits_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    for matches in [2, 3, 12] {
+        let raw: String = (0..400)
+            .flat_map(|file| {
+                (0..matches).map(move |line| {
+                    let (path, word) = (letters(file), letters(file * 12 + line));
+                    format!("{path}:{}:{word}\n", line + 1)
+                })
+            })
+            .collect();
+        for budget in [1024, 4096, 8192] {
+            if raw.len() < 2 * budget {
+                continue;
+            }
+            let view = compress::automatic_decision(
+                raw.as_bytes(),
+                Some(dir.path().to_path_buf()),
+                Some(Profile::Search),
+                Some(budget),
+            );
+            let (view, _) = view.unwrap_or_else(|e| panic!("{matches} {budget}: {e:#}"));
+            assert!(view.starts_with(b"[scopelet v5 ") && view.len() <= budget);
+            assert!(
+                view.len() * 10 > budget * 9,
+                "{matches} {budget}: {}",
+                view.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn files_a_search_could_not_read_do_not_hide_its_match() {
     let dir = tempfile::tempdir().unwrap();
@@ -3076,4 +3111,217 @@ fn json_projections_name_every_field_they_leave_out() {
         "{envelope}"
     );
     assert!(envelope.contains(r#""total_count":40"#), "{envelope}");
+}
+
+/// Pieces of real outputs glued at random, repeated with changing numbers:
+/// whatever a command prints, every profile gives a view or the output, and no
+/// failure. `SCOPELET_FUZZ` sets the number of outputs.
+#[test]
+fn no_output_and_no_command_line_makes_scopelet_fail() {
+    let pieces = [
+        "#",
+        "##",
+        "1",
+        "007",
+        "12.5s",
+        "%",
+        "0x1f",
+        "deadbeef1",
+        "-1-",
+        "::",
+        "/",
+        ".",
+        " ",
+        "  ",
+        "\t",
+        "\r",
+        "\r\r",
+        "\u{1b}[31m",
+        "\u{1b}[0m",
+        "\u{1b}]0;t\u{7}",
+        "\u{1b}",
+        "\u{1}",
+        "\u{0}",
+        "é",
+        "␍",
+        "日本",
+        "\u{301}",
+        "\u{2028}",
+        "\u{a0}",
+        "🎉",
+        "error: ",
+        "error/",
+        "Error::new",
+        "warning: ",
+        "E  ",
+        "No such file or directory",
+        "Permission denied",
+        "not ok ",
+        "CRITICAL",
+        "cannot",
+        "FATAL",
+        "diff --git a/x b/x",
+        "diff --git a/Cargo.lock b/Cargo.lock",
+        "--- a/x",
+        "+++ b/x",
+        "@@ -1,2 +1,2 @@",
+        "@@ -1 +1,9999999999999999999 @@",
+        "commit 1a2b3c4d5e6f",
+        "+",
+        "-",
+        "FAILED a.py::t[é.b]",
+        "FAILED a.py::",
+        "_____ t _____",
+        "_____ A.t[x.y] _____",
+        "a.py:3: ",
+        "FAIL a.test.js",
+        "PASS ",
+        "● ",
+        "● Console",
+        " FAIL  a.ts > b > é",
+        "at f (a.js:1:2)",
+        "--- FAIL: T/a (0.00s)",
+        "=== RUN   T/a",
+        "=== NAME  T",
+        "=== PAUSE T",
+        "    x_test.go:3: no",
+        "panic: ",
+        "ok  \tp\t0.1s",
+        "---- t stdout ----",
+        "thread 't' panicked at src/a.rs:1:2:",
+        "test result: ok. 1 passed; 0 failed; 0 ignored;",
+        "test result: FAILED. 99999999999999999999 passed; 1 failed; 0 ignored;",
+        "src/a.rs:12:",
+        "src/é.rs-13-",
+        "2026-12-01T10:00:00Z ",
+        "12:00:00",
+        "0f9e8d7c-0017-4b3a-9c8d-7e6f5a4b3c2d",
+        "{",
+        "}",
+        "[",
+        "]",
+        "\"",
+        ",",
+        ":",
+        "{\"a\":1,\"a\":2}",
+        "{\"a\":\"é\"}",
+        "drwxr-xr-x  2 a b 64 Dec  1 10:00 ",
+        "├── ",
+        "│   ",
+        "└── ",
+        "total 4",
+        "./a/b/c.rs",
+        "[scopelet ",
+        "| ",
+        "'",
+        "\\",
+        "$(",
+        "&&",
+        ";",
+        "python -m",
+        "uv run",
+        "pnpm exec",
+        "yarn",
+        "git -C",
+        "cargo test",
+        "rg -n",
+        "sed -n",
+        "npx",
+        "cat",
+        "cd",
+        "--",
+        "-",
+        "=",
+        "2>&1",
+        "\u{feff}",
+    ];
+    let mut state = 88172645463325252u64;
+    let mut random = |n: usize| -> usize {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = [
+        None,
+        Some(Profile::Tests),
+        Some(Profile::Search),
+        Some(Profile::Git),
+        Some(Profile::Logs),
+        Some(Profile::FileRead),
+        Some(Profile::Install),
+    ];
+    let cases = std::env::var("SCOPELET_FUZZ").map_or(300, |n| n.parse().unwrap());
+    let mut views = 0;
+    for case in 0..cases {
+        let mut raw = String::new();
+        for _ in 0..1 + random(12) {
+            if raw.len() > 40_000 {
+                break;
+            }
+            let line: Vec<&str> = (0..1 + random(6))
+                .map(|_| pieces[random(pieces.len())])
+                .collect();
+            let line = line.join(["", " "][random(2)]) + ["", " 1 of 1"][random(2)];
+            let _ = scopelet::commands::classify(&line);
+            let _ = scopelet::commands::classify_lenient(&line);
+            let _ = scopelet::commands::program(&line);
+            let _ = scopelet::commands::invokes_wrapper(&line);
+            let _ = scopelet::commands::anchors(&line);
+            let long = "é ab".repeat([0, 0, 0, 0, 0, 0, 0, 700][random(8)]);
+            let kind = random(3);
+            for i in 0..[1, 1, 3, 12, 60, 200][random(6)] {
+                // A counter, a state, a rare value, and now and then none.
+                let number = [i, i % 2, usize::from(i % 23 == 7)][kind];
+                let number = if random(30) == 0 {
+                    "#".into()
+                } else {
+                    number.to_string()
+                };
+                raw += &line.replacen('1', &number, 1 + random(3));
+                raw += &long;
+                raw += ["\n", "\n", "\n", "\r\n", "\r", ""][random(6)];
+            }
+        }
+        let profile = profiles[random(profiles.len())];
+        let budget = [None, Some(1024), Some(4096)][random(3)];
+        let name = format!("case {case}: {profile:?} {budget:?}");
+        let run = std::panic::catch_unwind(|| {
+            scopelet::compress::failure_signature(&raw);
+            let cache = Some(dir.path().to_path_buf());
+            compress::automatic_decision(raw.as_bytes(), cache, profile, budget)
+                .map(|(view, decision)| (view.into_owned(), decision.reason))
+        });
+        let kept = || {
+            let path = std::env::temp_dir().join("scopelet-failing-output.txt");
+            std::fs::write(&path, &raw).unwrap();
+            path
+        };
+        let Ok(Ok((view, reason))) = run else {
+            panic!("{name}: {run:?}, output in {}", kept().display());
+        };
+        if reason == compress::Reason::Compressed {
+            views += 1;
+            let view = String::from_utf8(view).unwrap();
+            assert!(original(dir.path(), &view) == raw.as_bytes(), "{name}");
+        } else {
+            assert!(view == raw.as_bytes(), "{name}");
+        }
+        // As a read of files, cut anywhere.
+        let cut = random(raw.len() + 1);
+        let files = [("a".to_owned(), cut), ("b".to_owned(), raw.len() - cut)];
+        let read = compress::automatic_read(
+            "cli",
+            None,
+            raw.as_bytes(),
+            Some(dir.path().to_path_buf()),
+            Some(Profile::FileRead),
+            budget,
+            &["é".to_owned(), "error".to_owned()],
+            &files,
+        );
+        assert!(!read.is_empty(), "{name}");
+    }
+    assert!(views * 10 > cases, "{views} views of {cases}");
 }
