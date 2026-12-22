@@ -1350,7 +1350,8 @@ fn text_units<'a>(
             } else {
                 clean::numbers_into(&views[i], &mut key, &mut numbers);
                 let found = rare.iter().position(|(place, value)| {
-                    numbers[*place].is_some_and(|(start, end)| {
+                    let number = numbers.get(*place).copied().flatten();
+                    number.is_some_and(|(start, end)| {
                         views[i][start as usize..end as usize] == **value
                     })
                 });

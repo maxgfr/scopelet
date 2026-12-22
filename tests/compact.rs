@@ -519,6 +519,35 @@ fn the_odd_number_among_similar_lines_is_shown() {
     }
 }
 
+/// A `#` of the text is not a number: a line holding one was read as the
+/// template of the numbered lines, whose rare number it does not have.
+#[test]
+fn a_hash_sign_is_not_a_masked_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = |hash: &str| {
+        let jobs: String = (1..301)
+            .map(|i| format!("job {i} finished with status 0\n"))
+            .collect();
+        format!("{jobs}job 301 finished with status 7\n{hash}")
+    };
+    for hash in [
+        "job # finished with status 0\n",
+        "job 9 finished with status #\n",
+        "job # finished with status #\n",
+        "job ## finished with status 7\n",
+    ] {
+        for raw in [raw(hash), format!("{hash}{}", raw(hash))] {
+            let output = compress(dir.path(), raw.as_bytes(), 4096);
+            assert!(output.contains(hash), "{output}");
+            assert!(
+                output.contains("job 301 finished with status 7"),
+                "{output}"
+            );
+            assert!(output.contains(" similar=300 "), "{output}");
+        }
+    }
+}
+
 #[test]
 fn numbers_that_only_count_or_tell_the_time_still_fold_together() {
     let dir = tempfile::tempdir().unwrap();

@@ -201,6 +201,9 @@ fn template_with(line: &str, out: &mut String, mut masked: impl FnMut(usize, usi
                     masked(start + stem.len(), i);
                 }
             }
+        } else if bytes[i] == b'#' {
+            out.push(HASH_SIGN);
+            i += 1;
         } else if bytes[i].is_ascii() {
             out.push(bytes[i] as char);
             i += 1;
@@ -211,6 +214,10 @@ fn template_with(line: &str, out: &mut String, mut masked: impl FnMut(usize, usi
         }
     }
 }
+
+/// Stands in a template for a `#` of the line, so that `#` is always a masked
+/// part and two lines of one template have the same ones.
+const HASH_SIGN: char = '\u{1}';
 
 /// Units a measurement may carry right after its number. `Z` is the UTC
 /// designator closing a timestamp's fraction (`12:00:01.137Z`).
@@ -468,5 +475,7 @@ mod tests {
         assert_eq!(template("id=deadbeef01 name=added"), "id=# name=added");
         assert_eq!(template("error: case 7 failed"), "error: case # failed");
         assert_eq!(template("café 3"), "café #");
+        // A `#` of the line is not a masked part.
+        assert_ne!(template("job # done"), template("job 4 done"));
     }
 }
