@@ -666,6 +666,25 @@ fn a_zero_before_a_label_is_the_value_of_the_label_before_it() {
     }
 }
 
+/// A failure counted under a label no vocabulary knows, in as many values as a
+/// template of so few lines cannot show apart.
+#[test]
+fn a_few_lines_that_count_no_failure_are_all_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    for lines in [6, 12, 20, 31] {
+        let line = |i: usize| {
+            let crashed = if i % 4 == 1 { i } else { 0 };
+            format!("job {i}: failed=0 crashed={crashed}\n")
+        };
+        let jobs: String = (0..lines).map(line).collect();
+        let raw = format!("{}summary:\n{jobs}", distinct_lines(900));
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        for i in 0..lines {
+            assert!(output.contains(&line(i)), "{lines} lines, {i}:\n{output}");
+        }
+    }
+}
+
 /// The same with more lines, and more values than a template shows apart.
 #[test]
 fn many_values_after_a_zero_are_not_folded_behind_it() {

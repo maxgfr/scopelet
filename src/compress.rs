@@ -41,6 +41,10 @@ const ODD_SHARE: u32 = 10;
 /// Values a number may take and still be a state (a status, an exit code)
 /// rather than a counter; also the rare values one template shows apart.
 const ODD_VALUES: usize = 8;
+/// Lines of one template that count no failure, below which each is shown: a
+/// number among fewer has too few values followed (a quarter of the lines) for
+/// all the rare ones to be told apart.
+const ZEROS_MIN_LINES: u32 = 4 * ODD_VALUES as u32;
 /// Values so few that a number taking them is a state however its lines are
 /// shared out: a flag, or an exit code that is 0, 1 or 2.
 const STATE_VALUES: usize = 3;
@@ -1573,48 +1577,39 @@ fn text_units<'a>(
     // One reusable buffer: a template key is only copied when it is new, so a
     // scan over many same-shaped lines allocates once, not once per line.
     let mut key = String::new();
-    fn join(
-        groups: &mut Vec<Group>,
-        first: &[u32],
-        slot: u32,
-        i: usize,
-        context: bool,
-        nearby: bool,
-        rewritten: bool,
-        zeros: bool,
-    ) {
-        let started = Group {
-            first: i as u32,
-            last: i as u32,
-            count: 1,
-            exact: true,
-            context,
-            nearby,
-            rewritten,
-            zeros,
-        };
+    // A group of line `i` alone.
+    let alone = |i: usize, zeros: bool| Group {
+        first: i as u32,
+        last: i as u32,
+        count: 1,
+        exact: true,
+        context: context.get(i),
+        nearby: nearby.get(i),
+        rewritten: rewritten.binary_search(&(i as u32)).is_ok(),
+        zeros,
+    };
+    fn join(groups: &mut Vec<Group>, first: &[u32], slot: u32, line: Group) {
         if slot as usize == groups.len() {
-            groups.push(started);
+            groups.push(line);
         } else if groups[slot as usize].count == 0 {
-            groups[slot as usize] = started;
+            groups[slot as usize] = line;
         } else {
             let group = &mut groups[slot as usize];
-            group.last = i as u32;
+            group.last = line.last;
             group.count += 1;
-            group.exact &= first[group.first as usize] == first[i];
-            group.context |= context;
-            group.nearby |= nearby;
-            group.rewritten |= rewritten;
+            group.exact &= first[group.first as usize] == first[line.first as usize];
+            group.context |= line.context;
+            group.nearby |= line.nearby;
+            group.rewritten |= line.rewritten;
         }
     }
     // A few repetitions inside a diagnostic's context stay in source order;
-    // massive repetition folds wherever it is. Too few lines that count no
-    // failure for a rare number to stand out (`unreachable=2 failed=0` for one
-    // of five hosts) are all shown.
+    // massive repetition folds wherever it is. A few lines that count no
+    // failure (`unreachable=2 failed=0` for one of five hosts) are all shown.
     let folds = |g: &Group| {
         g.count > 1
             && (!g.context || g.count as usize >= FOLD_IN_CONTEXT)
-            && (!g.zeros || g.exact || g.count >= ODD_MIN_LINES)
+            && (!g.zeros || g.exact || g.count >= ZEROS_MIN_LINES)
     };
     for (i, view) in views.iter().enumerate() {
         if trivial.get(i) {
@@ -1662,16 +1657,7 @@ fn text_units<'a>(
             slot_of_first[i] = slot;
             slot
         };
-        join(
-            &mut groups,
-            &first,
-            slot,
-            i,
-            context.get(i),
-            nearby.get(i),
-            rewritten.binary_search(&(i as u32)).is_ok(),
-            zeros.get(i),
-        );
+        join(&mut groups, &first, slot, alone(i, zeros.get(i)));
         owner[i] = slot;
     }
     drop(by_diagnostic);
@@ -1718,11 +1704,7 @@ fn text_units<'a>(
                 &mut groups,
                 &first,
                 slot,
-                i,
-                context.get(i),
-                nearby.get(i),
-                rewritten.binary_search(&(i as u32)).is_ok(),
-                zeros.get(i) && slot < odd_from,
+                alone(i, zeros.get(i) && slot < odd_from),
             );
             owner[i] = slot;
         }
@@ -1782,16 +1764,7 @@ fn text_units<'a>(
             slot_of_first[origin] = groups.len() as u32;
             groups.len() as u32
         };
-        join(
-            &mut groups,
-            &first,
-            slot,
-            i,
-            context.get(i),
-            nearby.get(i),
-            rewritten.binary_search(&(i as u32)).is_ok(),
-            false,
-        );
+        join(&mut groups, &first, slot, alone(i, false));
         owner[i] = slot;
     }
     drop(slot_of_first);
