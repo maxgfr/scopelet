@@ -574,7 +574,7 @@ fn a_failing_value_is_shown_however_many_lines_have_it() {
 fn a_count_of_no_failure_never_hides_one() {
     let dir = tempfile::tempdir().unwrap();
     type Line = fn(usize, usize) -> String;
-    let cases: [(&str, Line); 5] = [
+    let cases: [(&str, Line); 9] = [
         (": 9 passed, 3 failed", |i, failed| {
             let passed = if failed > 0 { 9 } else { 11 + i % 40 };
             format!("suite_{i:03}: {passed} passed, {failed} failed")
@@ -591,6 +591,18 @@ fn a_count_of_no_failure_never_hides_one() {
         ("3 errors", |i, failed| {
             format!("module {i} compiled with {failed} errors in {i}ms")
         }),
+        ("warnings=0 errors=3", |i, failed| {
+            format!("shard={i} warnings=0 errors={failed} rows={}", i * 13)
+        }),
+        ("warnings: 0 errors: 3", |i, failed| {
+            format!("shard {i} warnings: 0 errors: {failed}")
+        }),
+        (": 3 errors, 2 notes", |i, failed| {
+            format!("module {i}: {failed} errors, 2 notes")
+        }),
+        ("2 passed 3 failed 1 skipped", |i, failed| {
+            format!("suite {i} 2 passed {failed} failed {} skipped", failed / 3)
+        }),
     ];
     for (evidence, line) in cases {
         for at in [1, 250, 598] {
@@ -602,6 +614,85 @@ fn a_count_of_no_failure_never_hides_one() {
                 assert!(output.contains(evidence), "{evidence:?}:\n{output}");
                 assert!(output.len() < 1024, "{output}");
             }
+        }
+    }
+}
+
+/// Six jobs of one shape after a long build, the fourth with its own counts.
+fn six_jobs(line: impl Fn(usize) -> String) -> String {
+    let jobs: String = (0..6).map(|i| line(i) + "\n").collect();
+    format!("{}summary:\n{jobs}", distinct_lines(900))
+}
+
+/// The zero of `warnings=0 errors=4` is the warnings': read as the errors'
+/// count it folded the one job that failed behind those that did not. Too few
+/// lines share the template for its rare number to be shown apart.
+#[test]
+fn a_zero_before_a_label_is_the_value_of_the_label_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for shape in [
+        "job 03 lint: warnings=0 errors=4",
+        "job 03 lint: failed=0 errors=4",
+        "job 03 lint: warnings=0 failed=4",
+        "job 03 lint: warnings = 0 errors = 4",
+        "job 03 lint: warnings: 0 errors: 4",
+        "job 03 lint: warnings: 0 errors:4",
+        "job 03 lint: warnings: 0 errors 4",
+        "job 03 lint: warnings 0 errors 4",
+        "job 03 lint: warnings 0 errors: 4",
+        "job 03 lint: warnings 0 errors=4",
+        "job 03 lint: warnings\t0\terrors\t4",
+        "job 03 lint: warnings -> 0 errors -> 4",
+        "job 03 lint: warnings=0 error(s)=4",
+        "job 03 lint: warnings=0 errors(4)",
+        "job 03 lint: \"warnings\": 0 \"errors\": 4",
+        "job 03 lint: passed: 0 tests failed: 4",
+        "job 03: FAIL=0 ERROR=4",
+        "FAIL=0 ERROR=4 job=3",
+        "host-3 : ok=9    changed=2    unreachable=0    failed=4    skipped=0",
+        // Failures under a label no vocabulary knows.
+        "host-3 : ok=9    changed=2    unreachable=4    failed=0    skipped=0",
+        "job 03: failed=0 crashed=4",
+        "job 03: 0 failed, 4 broken",
+    ] {
+        let raw = six_jobs(|i| {
+            let line = shape.replacen('3', &i.to_string(), 1);
+            if i == 3 { line } else { line.replace('4', "0") }
+        });
+        for profile in [None, Some(Profile::Tests), Some(Profile::Logs)] {
+            let output = anchored(dir.path(), &raw, profile, &[]);
+            assert!(output.contains(shape), "{shape:?} hidden:\n{output}");
+        }
+    }
+}
+
+/// The same with more lines, and more values than a template shows apart.
+#[test]
+fn many_values_after_a_zero_are_not_folded_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    type Line = fn(usize, usize, usize) -> String;
+    let cases: [(&str, Line); 3] = [
+        ("errors=", |i, passed, errors| {
+            format!("suite {i}: passed={passed} failed=0 errors={errors}")
+        }),
+        ("errors: ", |i, passed, errors| {
+            format!("suite {i}: passed: {passed} failed: 0 errors: {errors}")
+        }),
+        ("ERROR=", |i, passed, errors| {
+            format!("suite {i}: PASS={passed} FAIL=0 ERROR={errors}")
+        }),
+    ];
+    for (label, line) in cases {
+        let raw: String = (0..600)
+            .map(|i| {
+                let errors = if i % 50 == 7 { i / 50 + 1 } else { 0 };
+                line(i, i * 7 % 501, errors) + "\n"
+            })
+            .collect();
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        for errors in 1..=12 {
+            let count = format!("{label}{errors}\n");
+            assert!(output.contains(&count), "{count:?} hidden:\n{output}");
         }
     }
 }

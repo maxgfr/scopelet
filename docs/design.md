@@ -559,8 +559,14 @@ ends with a file extension, is a path or an identifier (`src/error.rs`,
 failed`, `0 errors`, `errors: 0`, `failed=0`): a line with no other word of the
 vocabulary folds by template, where its numbers speak, and the first of its
 template ranks with the weak ones, so six hundred suites with `0 failed` never
-hide the one with `3 failed`. A number that names something (`job 0 failed`,
-`12:0 error`, `KeyError: 0`) counts nothing and leaves the word its meaning.
+hide the one with `3 failed`. Fewer than ten such lines of one template, too few
+for a rare number to be told from the usual one, are all shown (an Ansible
+recap where one host of five has `unreachable=2 failed=0`). A number that names
+something (`job 0 failed`, `12:0 error`, `KeyError: 0`) counts nothing and
+leaves the word its meaning, and so does one that may be the value of the label
+before it: in `warnings=0 errors=4` or `warnings: 0 errors: 4` the zero is the
+warnings'. Where the punctuation allows both readings (`warnings 0 errors 4`)
+the line stays a diagnostic: a line too many is cheap, a hidden failure is not.
 Each tier is filled alternately
 from the head and the tail so the final summary survives a flood of early
 diagnostics. When the view carries evidence ranked above context (the second

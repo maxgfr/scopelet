@@ -146,7 +146,7 @@ fn diagnostic(pattern: &regex::Regex, line: &str) -> bool {
 /// (`12:0  error`).
 static BEFORE_COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i-u:(?:^|[,;|(\[{=]|\b(?:and|with|found|were|had|total|passed|skipped|ignored|ok|succeeded|successful|warnings?|errors?|failures?|failed)[:,]?)\s*)$",
+        r"(?i-u:(?:^|[,;|(\[{]|\b(?:and|with|found|were|had|total|passed|skipped|ignored|ok|succeeded|successful|warnings?|errors?|failures?|failed)[:,]?)\s*)$",
     )
     .unwrap()
 });
@@ -159,10 +159,28 @@ static AFTER_COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// What follows the word of `0 errors`: the end, punctuation, more words or
+/// another count of none. After a number, or any mark that gives the word a
+/// value of its own (`errors=4`, `errors: 4`, `errors -> 4`), the zero may be
+/// the value of the label before it.
+static AFTER_NONE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"^(?-u:(?:\(s\))?["']?(?:\s*(?:$|[,;|)\]}]|[.!](?:\s|$))|\s+(?:[A-Za-z(]|0(?:$|[\s,;|)\]}]))))"#,
+    )
+    .unwrap()
+});
+/// The same after `label: 0 errors`: only what ends a count.
+static ENDS_NONE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"^(?-u:(?:\(s\))?["']?\s*(?:$|[,;|)\]}]|[.!](?:\s|$)))"#).unwrap()
+});
+
 /// Whether the vocabulary word at `at` counts nothing: `0 failed`, `0 errors`,
 /// `errors: 0`, `failed=0`, `0 Error(s)`. What a run that went well prints on
 /// every line is no diagnostic; as one it hid the line that counts three.
-/// `KeyError: 0` and `error: 0` are messages.
+/// `KeyError: 0` and `error: 0` are messages. In `warnings=0 errors=4` the zero
+/// is the value of the label before it; where the punctuation leaves both
+/// readings open the word keeps its meaning, since one more line costs less
+/// than a failure nobody sees.
 fn counts_nothing(line: &str, at: std::ops::Range<usize>) -> bool {
     let word = line[at.clone()].trim_start();
     let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
@@ -171,13 +189,18 @@ fn counts_nothing(line: &str, at: std::ops::Range<usize>) -> bool {
         return false;
     }
     let before = line[..at.end - word.len()].trim_end();
+    let after = &line[at.end..];
     if let Some(head) = before.strip_suffix('0')
         && !head.ends_with(|c: char| c.is_alphanumeric() || "._-/:".contains(c))
         && (is(&["errors", "tests failed"]) || BEFORE_COUNT.is_match(head))
+        && match head.trim_end().chars().next_back() {
+            Some('=' | '>') => false,
+            Some(':') => ENDS_NONE.is_match(after),
+            _ => AFTER_NONE.is_match(after),
+        }
     {
         return true;
     }
-    let after = &line[at.end..];
     let after = after.strip_prefix("(s)").unwrap_or(after);
     let quoted = after.strip_prefix(['"', '\'']);
     let after = quoted.unwrap_or(after).trim_start();
@@ -1339,6 +1362,8 @@ fn text_units<'a>(
         nearby: bool,
         /// A member overwrote text its view leaves out.
         rewritten: bool,
+        /// Its lines count no failure.
+        zeros: bool,
     }
     let mut views: Vec<Cow<'a, str>> = Vec::with_capacity(clean::line_count(&record.text));
     // Lines whose overwritten text is not shown: shown in part.
@@ -1556,6 +1581,7 @@ fn text_units<'a>(
         context: bool,
         nearby: bool,
         rewritten: bool,
+        zeros: bool,
     ) {
         let started = Group {
             first: i as u32,
@@ -1565,6 +1591,7 @@ fn text_units<'a>(
             context,
             nearby,
             rewritten,
+            zeros,
         };
         if slot as usize == groups.len() {
             groups.push(started);
@@ -1581,8 +1608,14 @@ fn text_units<'a>(
         }
     }
     // A few repetitions inside a diagnostic's context stay in source order;
-    // massive repetition folds wherever it is.
-    let folds = |g: &Group| g.count > 1 && (!g.context || g.count as usize >= FOLD_IN_CONTEXT);
+    // massive repetition folds wherever it is. Too few lines that count no
+    // failure for a rare number to stand out (`unreachable=2 failed=0` for one
+    // of five hosts) are all shown.
+    let folds = |g: &Group| {
+        g.count > 1
+            && (!g.context || g.count as usize >= FOLD_IN_CONTEXT)
+            && (!g.zeros || g.exact || g.count >= ODD_MIN_LINES)
+    };
     for (i, view) in views.iter().enumerate() {
         if trivial.get(i) {
             continue;
@@ -1637,6 +1670,7 @@ fn text_units<'a>(
             context.get(i),
             nearby.get(i),
             rewritten.binary_search(&(i as u32)).is_ok(),
+            zeros.get(i),
         );
         owner[i] = slot;
     }
@@ -1688,6 +1722,7 @@ fn text_units<'a>(
                 context.get(i),
                 nearby.get(i),
                 rewritten.binary_search(&(i as u32)).is_ok(),
+                zeros.get(i) && slot < odd_from,
             );
             owner[i] = slot;
         }
@@ -1755,6 +1790,7 @@ fn text_units<'a>(
             context.get(i),
             nearby.get(i),
             rewritten.binary_search(&(i as u32)).is_ok(),
+            false,
         );
         owner[i] = slot;
     }
@@ -1860,7 +1896,7 @@ fn text_units<'a>(
                 1
             }
         } else if zeros.get(i)
-            && (folds[slot] || first_of_template(&mut seen.weak, &views[i], &mut key))
+            && (folds[slot] || group.zeros)
             && !(odd_slots.contains(&(slot as u32)) && !context.get(first_line))
         {
             // The summary of a run that went well, behind what went wrong.
