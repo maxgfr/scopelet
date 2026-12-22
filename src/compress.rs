@@ -1471,14 +1471,15 @@ struct ListingLine {
 
 /// Parse `find`/`git ls-files` (a path per line), `ls -R` (`dir:` headers
 /// then names) or `tree` (`├── name` with four columns per level). None when
-/// the text is none of them, or a search result (`path:N:`).
+/// the text is none of them, or a search result (`path:N:`, or `path:text`
+/// from a search without line numbers).
 fn parse_listing(views: &[Cow<'_, str>]) -> Option<Vec<ListingLine>> {
     let nonblank: Vec<&str> = views
         .iter()
         .map(|v| v.as_ref())
         .filter(|v| !v.trim().is_empty())
         .collect();
-    if nonblank.len() < 2 || nonblank.iter().any(|v| search_line(v).is_some()) {
+    if nonblank.len() < 2 || nonblank.iter().any(|v| search_line(v, |_| true).is_some()) {
         return None;
     }
     let tree = nonblank.iter().filter(|v| v.contains("── ")).count() * 2 >= nonblank.len();
@@ -1487,6 +1488,7 @@ fn parse_listing(views: &[Cow<'_, str>]) -> Option<Vec<ListingLine>> {
     let paths = nonblank
         .iter()
         .all(|v| !v.starts_with(char::is_whitespace) && !v.contains('\t'))
+        && nonblank.iter().filter(|v| v.contains(':')).count() * 2 < nonblank.len()
         && nonblank.iter().filter(|v| v.contains('/')).count() * 2 >= nonblank.len();
     let other = |name: &str| ListingLine {
         directory: None,
@@ -1693,21 +1695,47 @@ const SEARCH_MATCHES: usize = 5;
 /// lockfile's diff) or an install's ordinary progress.
 const CAPPED: u8 = 9;
 
+/// Longest path looked for before a context line's number, and how many of
+/// its `-N-` may be part of the path.
+const PATH_LONGEST: usize = 4096;
+const PATH_NUMBERS: usize = 8;
+
 static SEARCH_MATCH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^([^\s:][^:]*?):([0-9]+):").unwrap());
-static SEARCH_CONTEXT: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^(\S.*?)-([0-9]+)-").unwrap());
+/// A time of day at the end of what `SEARCH_MATCH` takes for `path:N:`, with
+/// its seconds after it: a log line, or the context line `path-N-` shows one on.
+static SEARCH_CLOCK: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:|.*[^0-9A-Za-z_/.-]|.*[0-9]T|.*-[0-9]+-)[0-2][0-9]:[0-5][0-9]:$")
+        .unwrap()
+});
 
 /// The path of a `path:N:text` match or a `path-N-text` context line of
 /// `grep -n`/`rg -n` output, and whether it is a match. A context line's path
-/// is a guess until a neighbouring match names the same one.
-fn search_line(view: &str) -> Option<(&str, bool)> {
+/// is one that `known` tells a match of this search has: a date
+/// (`2026-12-01`) reads as line 12 of `2026` too.
+fn search_line(view: &str, known: impl Fn(&str) -> bool) -> Option<(&str, bool)> {
     if let Some(c) = SEARCH_MATCH.captures(view) {
-        return Some((c.get(1)?.as_str(), true));
+        let seconds = view.as_bytes()[c[0].len()..].first_chunk::<2>();
+        let clock = seconds.is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+            && SEARCH_CLOCK.is_match(&c[0]);
+        if !clock {
+            return Some((c.get(1)?.as_str(), true));
+        }
     }
-    SEARCH_CONTEXT
-        .captures(view)
-        .map(|c| (c.get(1).unwrap().as_str(), false))
+    if view.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // Where a path can end. Its own digits (a date) come first; a line of
+    // digits and dashes is not tried at every one.
+    view.match_indices('-')
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= PATH_LONGEST)
+        .filter(|&i| {
+            let rest = view[i + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+            i > 0 && rest.starts_with('-') && view.len() - rest.len() > i + 1
+        })
+        .take(PATH_NUMBERS)
+        .find_map(|i| known(&view[..i]).then_some((&view[..i], false)))
 }
 
 /// Match lines per file of every text record.
@@ -1715,7 +1743,7 @@ fn search_totals(data: &Dataset) -> HashMap<String, usize> {
     let mut totals: HashMap<String, usize> = HashMap::default();
     for record in data.records.iter().filter(|r| r.value.is_none()) {
         for line in record.text.split_inclusive('\n') {
-            if let Some((path, true)) = search_line(&clean::line_view(line)) {
+            if let Some((path, true)) = search_line(&clean::line_view(line), |_| false) {
                 *totals.entry(path.to_owned()).or_default() += 1;
             }
         }
@@ -1730,12 +1758,18 @@ fn search_totals(data: &Dataset) -> HashMap<String, usize> {
 /// such matches, are shown only with budget to spare. Returns (later, first).
 fn search_ranks(views: &[Cow<'_, str>], anchoring: &Anchoring<'_>) -> (Bits, Bits) {
     let n = views.len();
-    let lines: Vec<Option<(&str, bool)>> = views.iter().map(|v| search_line(v)).collect();
+    let mut lines: Vec<Option<(&str, bool)>> =
+        views.iter().map(|v| search_line(v, |_| false)).collect();
     let mut capped = Bits::new(n);
     let mut by_path: HashMap<&str, Vec<usize>> = HashMap::default();
     for (i, line) in lines.iter().enumerate() {
         if let Some((path, true)) = line {
             by_path.entry(path).or_default().push(i);
+        }
+    }
+    for (line, view) in lines.iter_mut().zip(views) {
+        if line.is_none() {
+            *line = search_line(view, |path| by_path.contains_key(path));
         }
     }
     for matches in by_path.values().filter(|m| m.len() > SEARCH_MATCHES) {
@@ -2100,14 +2134,22 @@ fn render(
     output: &mut String,
 ) {
     use std::fmt::Write;
-    fn file_of<'u>(unit: &'u Unit<'_>) -> Option<(&'u str, bool)> {
+    // A context line's path is one a match of this search has: a date
+    // (`2026-12-01`) reads as line 12 of `2026`.
+    fn file_in<'u>(
+        totals: Option<&HashMap<String, usize>>,
+        unit: &'u Unit<'_>,
+    ) -> Option<(&'u str, bool)> {
         unit.block()?;
-        search_line(unit.line.as_deref()?)
+        search_line(unit.line.as_deref()?, |path| {
+            totals.is_some_and(|t| t.contains_key(path))
+        })
     }
+    let paths = totals;
     let mut shown: HashMap<&str, usize> = HashMap::default();
     if totals.is_some() {
         for &k in selected {
-            if let Some((path, true)) = file_of(&units[k]) {
+            if let Some((path, true)) = file_in(paths, &units[k]) {
                 *shown.entry(path).or_default() += 1;
             }
         }
@@ -2116,12 +2158,12 @@ fn render(
     let mut i = 0;
     while i < selected.len() {
         if let Some(totals) = totals
-            && let Some((path, _)) = file_of(&units[selected[i]])
+            && let Some((path, _)) = file_in(paths, &units[selected[i]])
         {
             let mut j = i;
             while j + 1 < selected.len()
                 && consecutive(&units[selected[j]], &units[selected[j + 1]])
-                && file_of(&units[selected[j + 1]]).is_some_and(|(p, _)| p == path)
+                && file_in(paths, &units[selected[j + 1]]).is_some_and(|(p, _)| p == path)
             {
                 j += 1;
             }
@@ -2155,7 +2197,8 @@ fn render(
         // In a search, a range block never runs from one file into another.
         let same_file = |a: usize, b: usize| {
             totals.is_none()
-                || file_of(&units[a]).map(|(p, _)| p) == file_of(&units[b]).map(|(p, _)| p)
+                || file_in(paths, &units[a]).map(|(p, _)| p)
+                    == file_in(paths, &units[b]).map(|(p, _)| p)
         };
         let mut j = i;
         while j + 1 < selected.len()

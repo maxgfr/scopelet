@@ -623,13 +623,16 @@ or `PATH-` prefix, line a+k being the k-th. The path is metadata, the rest of
 each line source bytes. Each file's first and last match, its anchored matches
 and then its earliest, up to five, rank before any file's other matches, which
 fill only leftover budget; a file's first block counts its matches not shown
-as `more=N`. A range block never runs from one file into the next.
+as `more=N`. A range block never runs from one file into the next. A context
+line belongs to a file only when a match of the search names that file, and a
+time of day (`2026-12-01 07:00:12`) is not a `path:N:`: a log line stays whole.
 
 **Listings.** A `find`, `git ls-files`, `ls -R` or `tree` listing too long to
 show whole summarizes each directory of more than eight entries as `DIR/
 files=N ext=E:n,...` (four extensions, then `+K`) before its first entry, and
 shows only its first and last entries; smaller directories stay whole. A
-listing that fits is not folded, whatever directories it names.
+listing that fits is not folded, whatever directories it names. Lines half of
+which hold a colon (`rg` without `-n`) are matches, not a listing.
 
 **Installs.** The install profile (2 KiB) shows diagnostics, their context, the
 first and last lines and any closing summary (`added N packages`,
