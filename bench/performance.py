@@ -102,21 +102,31 @@ def binary_version(path):
     return subprocess.run([str(path),'--version'],capture_output=True,text=True,timeout=30).stdout.strip()
 
 
+# An arm's name is the name of files in the output directory: one component,
+# never a path, that no filesystem reads as another one's.
+ARM_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._+-]*')
+
+
 def parse_arm(text):
     """`NAME=PATH`, or a bare path named after its file."""
     name, sep, path = text.partition('=')
     if not sep:
         name, path = Path(text).name, text
-    if not name or not path:
-        raise argparse.ArgumentTypeError(f'expected NAME=PATH, got {text!r}')
+    if not path or not ARM_NAME.fullmatch(name):
+        raise argparse.ArgumentTypeError(f'expected NAME=PATH with a name of letters, digits and ._+-, got {text!r}')
     return name, Path(path)
 
 
 def run(options):
+    # Before anything is written.
+    names=[name for name,_ in options.binary]
+    for name in names:
+        if not ARM_NAME.fullmatch(name):raise ValueError(f'not an arm name: {name!r}')
+    # macOS keeps one file for two names that differ by case only: the second
+    # binary would replace the first and be compared with itself.
+    if len({name.casefold() for name in names})!=len(names):raise ValueError('arm names must be unique, whatever their case')
     out=options.out.resolve();out.mkdir(parents=True,exist_ok=False)
     frozen=out/'frozen';frozen.mkdir()
-    names=[name for name,_ in options.binary]
-    if len(set(names))!=len(names):raise ValueError('arm names must be unique')
     binaries={}
     for name, source in options.binary:
         binaries[name]=frozen/name;shutil.copy2(source,binaries[name])
@@ -136,6 +146,7 @@ def run(options):
         for name,(args,stdin) in cases.items():
             for state in ['cold','warm']:
                 key=f'{name}/{state}';report['cases'][key]={}
+                first=None
                 for rep in range(-options.warmups,options.repetitions):
                     hung=False
                     arms=list(names)
@@ -161,7 +172,10 @@ def run(options):
                             report['cases'][key].setdefault(arm,{'samples':[]})['samples'].append(sample)
                         if rep==options.repetitions-1 and arm in report['cases'][key]:
                             report['cases'][key][arm]['cache_bytes']=sum(p.stat().st_size for p in cache.rglob('*') if p.is_file())
-                    if rep>=0 and len(set(hashes.values()))>1:
+                    # The same bytes from every arm, and from one repetition to
+                    # the next: a lone arm has only itself to be compared with.
+                    first=first or hashes[arms[0]]
+                    if rep>=0 and set(hashes.values())!={first}:
                         report['output_mismatches'].append({'case':key,'repetition':rep,'stdout_sha256':hashes})
                     if hung:break
                 for cell in report['cases'][key].values():cell['summary']=summarize(cell['samples'])

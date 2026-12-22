@@ -26,8 +26,10 @@ class SummaryTests(unittest.TestCase):
     def test_arm_parsing_accepts_named_and_bare_paths(self):
         self.assertEqual(performance.parse_arm('release=/tmp/a'), ('release', Path('/tmp/a')))
         self.assertEqual(performance.parse_arm('/tmp/scopelet'), ('scopelet', Path('/tmp/scopelet')))
-        with self.assertRaises(argparse.ArgumentTypeError):
-            performance.parse_arm('=path')
+        self.assertEqual(performance.parse_arm('v1.2-rc+1=/a/b=c'), ('v1.2-rc+1', Path('/a/b=c')))
+        for text in ('=path', 'name=', '../../previous=/a', '/tmp/x=/a', 'a/b=/a', '..=/a', '.=/a', '..', '/', 'a\\b=/a', 'a\n=/a'):
+            with self.subTest(text), self.assertRaises(argparse.ArgumentTypeError):
+                performance.parse_arm(text)
 
 
 class FixtureTests(unittest.TestCase):
@@ -78,6 +80,32 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(report['output_mismatches']), 4)
         self.assertEqual(report['output_mismatches'][0]['case'], 'small/cold')
         self.assertEqual(sorted(report['output_mismatches'][0]['stdout_sha256']), ['baseline', 'candidate'])
+
+    def test_an_output_that_changes_between_repetitions_is_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / 'binary'; binary.write_bytes(b'frozen')
+            options = Namespace(out=root / 'out', binary=[('release', binary)], warmups=0, repetitions=3,
+                                stress=False, cases='small')
+            outputs = iter([b'view', b'', b'view'] + [b'view'] * 3)
+            with patch.object(performance, 'fixtures', side_effect=fake_fixture), \
+                    patch.object(performance, 'measure', side_effect=lambda *_: sample(next(outputs))), \
+                    patch.object(performance, 'binary_version', return_value='scopelet 0.0.0'), patch('builtins.print'):
+                report = performance.run(options)
+        self.assertEqual([(m['case'], m['repetition']) for m in report['output_mismatches']], [('small/cold', 1)])
+
+    def test_an_arm_name_never_leads_outside_the_output_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / 'binary'; binary.write_bytes(b'frozen')
+            previous = root / 'previous'; previous.write_bytes(b'mine')
+            for names in (['../../previous'], [str(previous)], ['..'], ['release', 'Release']):
+                options = Namespace(out=root / 'out', binary=[(name, binary) for name in names], warmups=0, repetitions=1,
+                                    stress=False, cases='typo')
+                with self.subTest(names), self.assertRaisesRegex(ValueError, 'arm name'):
+                    performance.run(options)
+                self.assertEqual(previous.read_bytes(), b'mine')
+                self.assertFalse((root / 'out').exists())
 
     def test_output_mismatch_fails_command(self):
         with patch('sys.argv', ['performance.py', '--binary', 'a=/a', '--out', 'unused']), \
