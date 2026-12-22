@@ -190,6 +190,73 @@ fn the_daily_cleanup_never_overwrites_a_file_it_did_not_write() {
     assert_eq!(report["removed_items"], 0);
 }
 
+/// Neither is a file of the name the passes keep what they read under.
+#[test]
+fn the_daily_cleanup_leaves_a_foreign_file_of_its_index_name() {
+    let home = Home::new();
+    let index = home.path("cache/clean-index");
+    let store = Store::open(Some(home.path("cache"))).unwrap();
+    let old = store.put("blob", b"old\n").unwrap();
+    for mine in [&b"my index\n"[..], br#"{"artifacts":{}}"#] {
+        write_aged(&index, mine);
+        age(&home.path(&format!("cache/blobs/{}", &old[5..])));
+        home.clean(true);
+        assert_eq!(fs::read(&index).unwrap(), mine);
+        assert!(store.get(&old).is_err(), "cleaned without it");
+        store.put("blob", b"old\n").unwrap();
+    }
+}
+
+/// A view in use is read by one daily pass and not again: the second here
+/// could not read it, and still knows which originals it names.
+#[cfg(unix)]
+#[test]
+fn the_daily_cleanup_reads_a_view_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let store = Store::open(Some(home.path("cache"))).unwrap();
+    let item = |id: &str| {
+        let (kind, hash) = id.split_once(':').unwrap();
+        home.path(&format!("cache/{kind}s/{hash}"))
+    };
+    let named = store.put("blob", b"named by a view\n").unwrap();
+    let view = json!({"schema_version":1,"scan_complete":true,"examined":0,"skipped":{},"notes":[],
+        "snapshots":[{"source":"f","blob":named,"bytes":16}],"records":[]});
+    let view = store.put_json(&view).unwrap();
+    age(&item(&named));
+    home.clean(true);
+    let unnamed = store.put("blob", b"named by none\n").unwrap();
+    age(&item(&unnamed));
+    fs::set_permissions(item(&view), fs::Permissions::from_mode(0o000)).unwrap();
+    home.clean(true);
+    fs::set_permissions(item(&view), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!item(&unnamed).exists(), "the view was read again");
+    assert!(item(&named).exists() && item(&view).exists());
+}
+
+/// A folder of the cache that is a link leads out of it: the daily cleanup
+/// goes nowhere, as `scopelet clean` refuses to.
+#[cfg(unix)]
+#[test]
+fn the_daily_cleanup_never_follows_a_linked_folder() {
+    let bytes = b"kept elsewhere\n";
+    let run = format!(r#"{{"artifact":"artifact:{}","at":1}}"#, "a".repeat(64));
+    for (folder, name, bytes) in [
+        ("blobs", digest(bytes), &bytes[..]),
+        ("artifacts", digest(bytes), &bytes[..]),
+        ("last-runs", "none".to_owned(), run.as_bytes()),
+    ] {
+        let home = Home::new();
+        let outside = home.path(&format!("outside/{name}"));
+        write_aged(&outside, bytes);
+        let linked = home.path(&format!("cache/{folder}"));
+        let _ = fs::remove_dir_all(&linked);
+        std::os::unix::fs::symlink(outside.parent().unwrap(), &linked).unwrap();
+        home.clean(true);
+        assert!(outside.exists(), "removed through {folder}");
+    }
+}
+
 /// What a damaged original held cannot be told from a user's file.
 #[test]
 fn a_damaged_original_is_kept_and_does_not_stop_the_cleanup() {

@@ -631,24 +631,34 @@ fn a_cache_is_cleaned_by_itself_once_a_day_and_keeps_what_recent_views_name() {
     let report: Value = serde_json::from_slice(&std::fs::read(&stamp).unwrap()).unwrap();
     assert_eq!(report["removed_items"], 2, "{report}");
 
-    // Over the size limit, what was not used for a week goes, no more. The
-    // large file has the name of an item and no item is that large: it counts,
-    // and stays however old it is.
-    let large = store.root.join("blobs").join("b".repeat(64));
-    let file = std::fs::File::create(&large).unwrap();
-    file.set_len(3 << 30).unwrap();
-    drop(file);
-    age(&large, 8);
+    // No item is as large as these files with the name of one: they are not
+    // Scopelet's, and removing what is does not make room for them.
+    let blobs = store.root.join("blobs");
+    let sparse = |name: char, size: u64, days: u64| {
+        let path = blobs.join(name.to_string().repeat(64));
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        age(&path, days);
+        path
+    };
+    let large = [sparse('a', 1 << 30, 8), sparse('b', 3 << 30, 60)];
     let unused = store.put("blob", b"unused for a week\n").unwrap();
     let used = store.put("blob", b"used this week\n").unwrap();
     age(&item(&store, &unused), 8);
     age(&item(&store, &used), 6);
     age(&stamp, 2);
     compress("");
+    assert!(store.get(&unused).is_ok(), "the cache is small");
+    assert!(store.dataset(&recent).is_ok());
+    assert!(large.iter().all(|path| path.exists()), "not Scopelet's");
+
+    // Over the size limit, what was not used for a week goes, no more.
+    for name in "123456789".chars() {
+        sparse(name, 256 << 20, 1);
+    }
+    age(&stamp, 2);
+    compress("");
     assert!(store.get(&unused).is_err() && store.get(&used).is_ok());
     assert!(store.get(&shared).is_err(), "its artifact was evicted too");
-    assert!(large.exists(), "nothing Scopelet wrote");
-    std::fs::remove_file(large).unwrap();
 }
 
 #[test]

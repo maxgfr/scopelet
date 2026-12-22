@@ -279,9 +279,94 @@ pub const AUTO_DAYS: u64 = 30;
 pub const AUTO_SIZE: u64 = 2 << 30;
 const AUTO_SPARE: Duration = Duration::from_secs(7 * 86400);
 /// Time an automatic cleanup may take; what is left waits for the next one.
+/// Reading artifacts takes half of it at most, so that some is left to remove.
 const AUTO_TIME: Duration = Duration::from_secs(1);
 /// Its last pass: the modification time says when, the text what it removed.
 const LAST_CLEAN: &str = "last-clean";
+
+/// What the passes of the automatic cleanup have read, so that each goes on
+/// where the last one stopped: the bytes of an item never change, and reading
+/// all those in use again every day would leave no time to remove any.
+const CLEAN_INDEX: &str = "clean-index";
+
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CleanIndex {
+    /// The originals each artifact names, by the hash of both.
+    artifacts: BTreeMap<String, Vec<String>>,
+    /// Files with the name of an item that hold none, by folder and name, with
+    /// their size and modification time when they were read.
+    foreign: BTreeMap<String, (u64, u64)>,
+    #[serde(skip)]
+    changed: bool,
+}
+
+impl CleanIndex {
+    /// None when a file of that name is not one: it is left alone.
+    fn read(root: &Path) -> Option<Self> {
+        let path = root.join(CLEAN_INDEX);
+        match fs::symlink_metadata(&path) {
+            Ok(found) if !found.is_file() => None,
+            Ok(_) => serde_json::from_slice(&read_bounded(&path, MAX_STORE_FILE).ok()?).ok(),
+            Err(_) => Some(Self::default()),
+        }
+    }
+    /// Best effort: without it the next pass reads again.
+    fn save(&mut self, root: &Path) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
+        let write = || -> Result<()> {
+            let mut temp = tempfile::Builder::new()
+                .prefix(TEMP_PREFIX)
+                .rand_bytes(12)
+                .tempfile_in(root)?;
+            serde_json::to_writer(BufWriter::new(temp.as_file_mut()), self)?;
+            temp.persist(root.join(CLEAN_INDEX))?;
+            Ok(())
+        };
+        let _ = write();
+    }
+    /// Forget what is gone.
+    fn prune(&mut self, root: &Path, listed: impl Fn(&str) -> bool) {
+        let known = self.artifacts.len() + self.foreign.len();
+        self.artifacts.retain(|name, _| listed(name));
+        self.foreign.retain(|name, _| root.join(name).exists());
+        self.changed |= self.artifacts.len() + self.foreign.len() != known;
+    }
+    fn stamp(metadata: &fs::Metadata) -> (u64, u64) {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        (metadata.len(), modified.map_or(0, |d| d.as_nanos() as u64))
+    }
+    /// Whether the file is known to be no item, by its size alone or because
+    /// it was read and has not changed since.
+    fn is_foreign(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        metadata.len() > MAX_STORE_FILE as u64
+            || self.foreign.get(&in_folder(path)) == Some(&Self::stamp(metadata))
+    }
+    fn add_foreign(&mut self, path: &Path) {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            self.foreign.insert(in_folder(path), Self::stamp(&metadata));
+            self.changed = true;
+        }
+    }
+}
+
+/// An item's folder and name: `blobs/HASH`.
+fn in_folder(path: &Path) -> String {
+    let folder = path.parent().and_then(Path::file_name).unwrap_or_default();
+    let name = path.file_name().unwrap_or_default();
+    Path::new(folder).join(name).to_string_lossy().into_owned()
+}
+
+/// Whether `path` is a directory itself, and no link to one: a cleanup never
+/// removes anything outside the cache.
+fn own_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
 
 /// What a cleanup removes, and how far it goes.
 struct Limits {
@@ -289,7 +374,10 @@ struct Limits {
     max_size: Option<u64>,
     /// Items modified this recently are never evicted for the size.
     spare: Duration,
-    deadline: Option<std::time::Instant>,
+    /// When an automatic pass stops reading artifacts, and when it stops. At
+    /// least one is read and one removed whatever the time, so a slow disk
+    /// delays the cleanup and never prevents it.
+    until: Option<(std::time::Instant, std::time::Instant)>,
 }
 
 /// Where the latest automatic view of each conversation is recorded, one file
@@ -767,6 +855,9 @@ impl Store {
     /// holds more than `max_size` bytes, the least recently used ones that
     /// were not modified within the last hour.
     ///
+    /// A file named as an item that holds none stays, and is not counted
+    /// against `max_size`: removing items would not make it any smaller.
+    ///
     /// A surviving artifact whose bytes do not match its name is removed and
     /// counted as corrupt. One that is intact but cannot be read (a schema
     /// from a newer release, unreadable permissions) is kept, and no original
@@ -779,7 +870,7 @@ impl Store {
             age: Duration::from_secs(older_days.saturating_mul(86400)),
             max_size,
             spare: Duration::from_secs(3600),
-            deadline: None,
+            until: None,
         })
     }
 
@@ -796,7 +887,12 @@ impl Store {
         let store = Self {
             root: cache_root(path),
         };
-        if !store.root.join("artifacts").is_dir() || !store.root.join("blobs").is_dir() {
+        let folders = [
+            &store.root,
+            &store.root.join("artifacts"),
+            &store.root.join("blobs"),
+        ];
+        if !folders.into_iter().all(|folder| own_directory(folder)) {
             return None;
         }
         let stamp = store.root.join(LAST_CLEAN);
@@ -821,12 +917,13 @@ impl Store {
             .open(&stamp)
             .and_then(|file| file.set_modified(now))
             .ok()?;
+        let started = std::time::Instant::now();
         let report = store
             .sweep(&Limits {
                 age: Duration::from_secs(AUTO_DAYS * 86400),
                 max_size: Some(AUTO_SIZE),
                 spare: AUTO_SPARE,
-                deadline: Some(std::time::Instant::now() + AUTO_TIME),
+                until: Some((started + AUTO_TIME / 2, started + AUTO_TIME)),
             })
             .ok()?;
         let _ = fs::write(&stamp, serde_json::to_vec(&report).ok()?);
@@ -835,24 +932,32 @@ impl Store {
 
     fn sweep(&self, limits: &Limits) -> Result<CleanReport> {
         let Limits { age, max_size, .. } = *limits;
-        let late = || {
-            limits
-                .deadline
-                .is_some_and(|at| std::time::Instant::now() >= at)
-        };
+        let past = |at: std::time::Instant| std::time::Instant::now() >= at;
         let now = SystemTime::now();
         let aged = |modified: SystemTime| now.duration_since(modified).unwrap_or_default() >= age;
         let mut report = CleanReport::default();
-        let remove = |path: &Path, bytes: u64, report: &mut CleanReport| -> Result<Removal> {
+        // An explicit cleanup verifies every artifact, whatever was read before.
+        let saved = limits.until.and_then(|_| CleanIndex::read(&self.root));
+        let persistent = saved.is_some();
+        let mut index = saved.unwrap_or_default();
+        let mut foreign_bytes = 0;
+        let mut tried = false;
+        let mut remove = |path: &Path,
+                          bytes: u64,
+                          report: &mut CleanReport,
+                          index: &mut CleanIndex|
+         -> Result<Removal> {
+            if std::mem::replace(&mut tried, true) && limits.until.is_some_and(|(_, at)| past(at)) {
+                return Ok(Removal::Spared);
+            }
             let folder = path.parent().and_then(Path::file_name);
             let head = folder
                 .is_some_and(|f| f == "artifacts")
                 .then_some(ARTIFACT_HEAD);
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if late() {
-                return Ok(Removal::Spared);
-            }
             if !is_item(path, name, head) && path.exists() {
+                index.add_foreign(path);
+                foreign_bytes += bytes;
                 return Ok(Removal::Foreign);
             }
             // Another process may have used it since it was listed, or have
@@ -869,84 +974,104 @@ impl Store {
             report.removed_bytes += bytes;
             Ok(Removal::Gone)
         };
-        // Items that survive the age pass, for size eviction.
-        let mut kept: Vec<Kept> = Vec::new();
-        let mut referenced: BTreeMap<String, usize> = BTreeMap::new();
-        let mut originals_known = true;
-        for item in fs::read_dir(self.root.join("artifacts"))? {
-            let item = item?;
-            if !item.file_type()?.is_file() {
-                continue;
-            }
-            let name = item.file_name().to_string_lossy().into_owned();
-            let metadata = item.metadata()?;
-            if !content_hash_name(&name) {
-                // Foreign files are never cache items: leave them where they are.
-                report.reaped(reap_temporary(&item, &name, now, age)?);
-                continue;
-            }
-            if aged(metadata.modified()?) {
-                match remove(&item.path(), metadata.len(), &mut report)? {
-                    Removal::Gone => {}
-                    // It names no original of ours.
-                    Removal::Foreign => report.kept_bytes += metadata.len(),
-                    // In use again: so are the originals it names.
-                    Removal::Spared => {
-                        originals_known = false;
-                        report.kept_bytes += metadata.len();
-                    }
-                }
-                continue;
-            }
-            let bytes = match read_bounded(&item.path(), MAX_STORE_FILE) {
-                Ok(bytes) if !late() => bytes,
-                _ => {
-                    originals_known = false;
-                    report.kept_bytes += metadata.len();
+        let mut too_large = 0;
+        // The files of a folder named as items are, those known to hold none
+        // left out.
+        let mut items = |folder: &str, index: &CleanIndex, report: &mut CleanReport| {
+            let mut items = Vec::new();
+            for item in fs::read_dir(self.root.join(folder))? {
+                let item = item?;
+                if !item.file_type()?.is_file() {
                     continue;
                 }
-            };
-            if digest(&bytes) != name {
-                match remove(&item.path(), metadata.len(), &mut report)? {
-                    Removal::Gone => report.corrupt += 1,
-                    _ => report.kept_bytes += metadata.len(),
+                let name = item.file_name().to_string_lossy().into_owned();
+                let metadata = item.metadata()?;
+                if !content_hash_name(&name) {
+                    // Foreign files are never cache items: leave them where they are.
+                    report.reaped(reap_temporary(&item, &name, now, age)?);
+                } else if index.is_foreign(&item.path(), &metadata) {
+                    too_large += metadata.len();
+                } else {
+                    items.push((name, Kept::new(&item, &metadata)?));
                 }
-                continue;
             }
-            match references_in(&bytes) {
-                Ok(blobs) => {
-                    for blob in &blobs {
-                        *referenced.entry(blob.clone()).or_default() += 1;
-                    }
-                    kept.push(Kept::new(&item, &metadata, blobs)?);
-                }
-                Err(_) => {
-                    // Intact but unreadable here: keep it and its originals.
-                    originals_known = false;
-                    report.kept_bytes += metadata.len();
-                }
+            anyhow::Ok(items)
+        };
+        // Items that survive the age pass, for size eviction, and how many of
+        // the artifacts among them may name any original.
+        let mut kept: Vec<Kept> = Vec::new();
+        let mut unknown = 0usize;
+        let mut referenced: BTreeMap<String, usize> = BTreeMap::new();
+        let artifacts = items("artifacts", &index, &mut report)?;
+        let present: std::collections::HashSet<&str> =
+            artifacts.iter().map(|(name, _)| name.as_str()).collect();
+        index.prune(&self.root, |name| present.contains(name));
+        // What is old goes first: nothing has to be read to be certain of it.
+        let mut surviving = Vec::new();
+        for (name, item) in artifacts {
+            if !aged(item.modified)
+                || remove(&item.path, item.bytes, &mut report, &mut index)? == Removal::Spared
+            {
+                surviving.push((name, item));
             }
         }
-        for item in fs::read_dir(self.root.join("blobs"))? {
-            let item = item?;
-            if !item.file_type()?.is_file() {
-                continue;
-            }
-            let name = item.file_name().to_string_lossy().into_owned();
-            let metadata = item.metadata()?;
-            if !content_hash_name(&name) {
-                report.reaped(reap_temporary(&item, &name, now, age)?);
-                continue;
-            }
-            let id = format!("blob:{name}");
-            if originals_known && !referenced.contains_key(&id) && aged(metadata.modified()?) {
-                if remove(&item.path(), metadata.len(), &mut report)? != Removal::Gone {
-                    report.kept_bytes += metadata.len();
-                }
-            } else if originals_known {
-                kept.push(Kept::new(&item, &metadata, Vec::new())?);
+        let mut read = false;
+        for (name, mut item) in surviving {
+            if limits.until.is_some() && index.artifacts.contains_key(&name) {
+                item.blobs = index.artifacts.get(&name).cloned();
+            } else if std::mem::replace(&mut read, true)
+                && limits.until.is_some_and(|(reading, _)| past(reading))
+            {
+                // Its turn comes in a later pass.
             } else {
-                report.kept_bytes += metadata.len();
+                let Ok(bytes) = read_bounded(&item.path, MAX_STORE_FILE) else {
+                    unknown += 1;
+                    report.kept_bytes += item.bytes;
+                    continue;
+                };
+                if digest(&bytes) != name {
+                    match remove(&item.path, item.bytes, &mut report, &mut index)? {
+                        Removal::Gone => report.corrupt += 1,
+                        Removal::Foreign => {}
+                        Removal::Spared => report.kept_bytes += item.bytes,
+                    }
+                    continue;
+                }
+                let Ok(mut blobs) = references_in(&bytes) else {
+                    // Intact but unreadable here: keep it and its originals.
+                    unknown += 1;
+                    report.kept_bytes += item.bytes;
+                    continue;
+                };
+                blobs.sort_unstable();
+                blobs.dedup();
+                index.artifacts.insert(name, blobs.clone());
+                index.changed = true;
+                item.blobs = Some(blobs);
+            }
+            match &item.blobs {
+                Some(blobs) => {
+                    for blob in blobs {
+                        *referenced.entry(blob.clone()).or_default() += 1;
+                    }
+                }
+                None => unknown += 1,
+            }
+            kept.push(item);
+        }
+        if persistent {
+            // Before anything else, in case this process is stopped.
+            index.save(&self.root);
+        }
+        for (name, mut item) in items("blobs", &index, &mut report)? {
+            let id = format!("blob:{name}");
+            if unknown == 0 && !referenced.contains_key(&id) && aged(item.modified) {
+                if remove(&item.path, item.bytes, &mut report, &mut index)? == Removal::Spared {
+                    report.kept_bytes += item.bytes;
+                }
+            } else {
+                item.original = Some(id);
+                kept.push(item);
             }
         }
         // `last` is published through a temporary in the root itself: one
@@ -960,10 +1085,9 @@ impl Store {
         }
         // What each conversation last recorded names an artifact, no more: a
         // record is of no use once that artifact can be gone by age.
-        for item in fs::read_dir(self.root.join(LAST_RUNS))
-            .into_iter()
-            .flatten()
-        {
+        let runs = self.root.join(LAST_RUNS);
+        let runs = own_directory(&runs).then(|| fs::read_dir(runs));
+        for item in runs.into_iter().flatten().flatten() {
             let item = item?;
             let name = item.file_name();
             if name.to_str().is_some_and(run_name)
@@ -978,62 +1102,75 @@ impl Store {
         let (items, bytes) = crate::line_index::clean(&self.root, now, age)?;
         report.removed_items += items;
         report.removed_bytes += bytes;
-        // Items that cannot be evicted (unreadable artifacts and the originals
-        // they may name) still count against the limit.
+        // Artifacts that cannot be evicted, being unreadable, still count
+        // against the limit.
         let mut total: u64 = report.kept_bytes + kept.iter().map(|k| k.bytes).sum::<u64>();
         if let Some(limit) = max_size {
             // Least recently used first. An original still named by a kept
-            // artifact waits until that artifact goes.
+            // artifact, or that one not read may name, waits until it goes.
             kept.sort_by_key(|k| k.modified);
-            let recent =
-                |k: &Kept| now.duration_since(k.modified).unwrap_or_default() < limits.spare;
-            let blob_id = |k: &Kept| {
-                k.path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .filter(|d| *d == "blobs")
-                    .and_then(|_| k.path.file_name())
-                    .map(|n| format!("blob:{}", n.to_string_lossy()))
-            };
-            let mut evicted = vec![false; kept.len()];
-            let mut waiting: Vec<usize> = Vec::new();
+            let mut waiting: BTreeMap<String, usize> = BTreeMap::new();
             for i in 0..kept.len() {
-                if total <= limit {
+                let unused = now.duration_since(kept[i].modified).unwrap_or_default();
+                if total <= limit || unused < limits.spare {
                     break;
                 }
-                if recent(&kept[i]) {
-                    continue;
-                }
-                if let Some(id) = blob_id(&kept[i])
-                    && referenced.get(&id).is_some_and(|&n| n > 0)
+                if let Some(id) = &kept[i].original
+                    && (unknown > 0 || referenced.get(id).is_some_and(|&n| n > 0))
                 {
-                    waiting.push(i);
+                    waiting.insert(id.clone(), i);
                     continue;
                 }
-                if remove(&kept[i].path, kept[i].bytes, &mut report)? != Removal::Gone {
+                if remove(&kept[i].path, kept[i].bytes, &mut report, &mut index)? == Removal::Spared
+                {
                     continue;
                 }
-                evicted[i] = true;
                 total -= kept[i].bytes;
-                for blob in std::mem::take(&mut kept[i].blobs) {
-                    if let Some(n) = referenced.get_mut(&blob) {
-                        *n -= 1;
-                    }
+                if kept[i].original.is_some() {
+                    continue;
                 }
                 // Originals freed by this artifact are older: they go first.
-                for &w in &waiting {
+                let mut freed = Vec::new();
+                match std::mem::take(&mut kept[i].blobs) {
+                    Some(blobs) => {
+                        for blob in blobs {
+                            let Some(n) = referenced.get_mut(&blob) else {
+                                continue;
+                            };
+                            *n -= 1;
+                            if *n == 0 && unknown == 0 {
+                                freed.extend(waiting.remove(&blob));
+                            }
+                        }
+                    }
+                    None => {
+                        unknown -= 1;
+                        if unknown == 0 {
+                            waiting.retain(|id, &mut at| {
+                                let named = referenced.get(id).is_some_and(|&n| n > 0);
+                                if !named {
+                                    freed.push(at);
+                                }
+                                named
+                            });
+                        }
+                    }
+                }
+                freed.sort_unstable();
+                for at in freed {
                     if total > limit
-                        && !evicted[w]
-                        && blob_id(&kept[w]).is_some_and(|id| referenced.get(&id) == Some(&0))
-                        && remove(&kept[w].path, kept[w].bytes, &mut report)? == Removal::Gone
+                        && remove(&kept[at].path, kept[at].bytes, &mut report, &mut index)?
+                            != Removal::Spared
                     {
-                        evicted[w] = true;
-                        total -= kept[w].bytes;
+                        total -= kept[at].bytes;
                     }
                 }
             }
         }
-        report.kept_bytes = total;
+        if persistent {
+            index.save(&self.root);
+        }
+        report.kept_bytes = total + foreign_bytes + too_large;
         Ok(report)
     }
 }
@@ -1069,22 +1206,25 @@ impl CleanReport {
     }
 }
 
-/// A cache item that survived the age pass.
+/// A cache item, as listed.
 struct Kept {
     path: PathBuf,
     modified: SystemTime,
     bytes: u64,
-    /// Originals an artifact names; empty for originals and indexes.
-    blobs: Vec<String>,
+    /// Its reference when it is an original.
+    original: Option<String>,
+    /// Originals an artifact names, once it was read.
+    blobs: Option<Vec<String>>,
 }
 
 impl Kept {
-    fn new(item: &fs::DirEntry, metadata: &fs::Metadata, blobs: Vec<String>) -> Result<Self> {
+    fn new(item: &fs::DirEntry, metadata: &fs::Metadata) -> Result<Self> {
         Ok(Self {
             path: item.path(),
             modified: metadata.modified()?,
             bytes: metadata.len(),
-            blobs,
+            original: None,
+            blobs: None,
         })
     }
 }
@@ -1092,6 +1232,34 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: u64 = 86400;
+
+    fn age(path: &Path, days: u64) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(days * DAY))
+            .unwrap();
+    }
+
+    /// A view and its original of a kilobyte, both last used `days` ago.
+    fn view(store: &Store, name: &str, days: u64) -> [PathBuf; 2] {
+        let blob = store.put("blob", name.repeat(1000).as_bytes()).unwrap();
+        let data = crate::model::Dataset {
+            snapshots: vec![crate::model::Snapshot {
+                source: "f".into(),
+                blob: blob.clone(),
+                bytes: 0,
+                local_path: None,
+            }],
+            ..Default::default()
+        };
+        let artifact = store.put_json(&data).unwrap();
+        [artifact, blob].map(|id| {
+            let path = store.location(&id).unwrap();
+            age(&path, days);
+            path
+        })
+    }
 
     /// Of two processes that record their first view at once, one creates the
     /// folder: the other's record is written as well.
@@ -1109,5 +1277,72 @@ mod tests {
             Ok(written?)
         });
         assert_eq!(fs::read(folder.join("none")).unwrap(), b"{}");
+    }
+
+    fn size(store: &Store) -> u64 {
+        ["artifacts", "blobs"]
+            .iter()
+            .flat_map(|folder| fs::read_dir(store.root.join(folder)).unwrap())
+            .map(|item| item.unwrap())
+            .filter(|item| content_hash_name(&item.file_name().to_string_lossy()))
+            .map(|item| item.metadata().unwrap().len())
+            .sum()
+    }
+
+    /// However little a pass has time for, the next one goes on from there:
+    /// what is old goes, then the cache shrinks to its limit, although no pass
+    /// has the time to read what is in use.
+    #[test]
+    fn a_starved_cleanup_shrinks_the_cache_to_its_limit_over_its_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path().join("cache"))).unwrap();
+        let used: Vec<_> = (0..3)
+            .map(|i| view(&store, &format!("used {i}"), 1))
+            .collect();
+        let unused: Vec<_> = (0..6)
+            .map(|i| view(&store, &format!("unused {i}"), 10 + i))
+            .collect();
+        let old: Vec<_> = (0..4)
+            .map(|i| view(&store, &format!("old {i}"), 40))
+            .collect();
+        // Named by a view in use, though older than any other.
+        age(&used[0][1], 60);
+        // Its name is an item's and its bytes are not: read once, not each day.
+        let damaged = store.root.join("blobs").join("d".repeat(64));
+        fs::write(&damaged, b"mine").unwrap();
+        age(&damaged, 90);
+        let limit = 2 * size(&store) / 5;
+        let pass = |store: &Store| {
+            let now = std::time::Instant::now();
+            store
+                .sweep(&Limits {
+                    age: Duration::from_secs(30 * DAY),
+                    max_size: Some(limit),
+                    spare: Duration::from_secs(7 * DAY),
+                    until: Some((now, now)),
+                })
+                .unwrap()
+        };
+        let mut passes = 0;
+        while old.iter().flatten().any(|path| path.exists()) || size(&store) > limit {
+            let before = size(&store);
+            let report = pass(&store);
+            passes += 1;
+            assert!(report.removed_items <= 1, "out of time: {report:?}");
+            // Reading all nine in use takes nine passes; the old views go
+            // meanwhile, and each pass after removes something.
+            assert!(passes <= 40, "no end: {before} bytes, limit {limit}");
+        }
+        for path in used.iter().flatten() {
+            assert!(path.exists(), "in use");
+        }
+        assert!(damaged.exists());
+        assert!(unused[0][0].exists(), "the least recently used goes first");
+        for [artifact, original] in &unused {
+            assert!(original.exists() || !artifact.exists(), "named by a view");
+        }
+        // Nothing is left to do.
+        assert_eq!(pass(&store).removed_items, 0);
+        assert_eq!(pass(&store).removed_items, 0);
     }
 }

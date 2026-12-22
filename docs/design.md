@@ -79,26 +79,37 @@ after the answer of a command that stores or reads evidence, or at a session
 start: it removes what was unused for 30 days and, in a cache over 2 GiB, the least
 recently used items down to that size, never one used within a week. Writing,
 expanding or paging an item uses it, and an original stays as long as an
-artifact that names it, so no reference a recent view shows expires. It stops
-after a second (originals then stay, since the artifacts not read may name
-them), leaves a cache it sees for the first time alone for a day, and writes what
-it removed in `<cache>/last-clean`, whose date is the last pass;
+artifact that names it, so no reference a recent view shows expires. It takes
+about a second, half of it at most to read artifacts, and the item it is reading
+then is its last; the next pass goes on from there. What is
+old by its date goes first, since nothing has to be read to be certain of it.
+Which originals an artifact names never changes, so each is read once and what
+it names is kept in `<cache>/clean-index`, with the files found to be no item.
+Until every artifact in use was read, no original goes; for the size, an
+artifact goes without being read. A pass reads one artifact and removes one item
+at least, however slow the disk, so the cache comes down to its limit over the
+passes. It leaves a cache it sees for the first time alone for a day, and one
+with a folder that is a symbolic link altogether, and writes what it
+removed in `<cache>/last-clean`, whose date is the last pass;
 `SCOPELET_AUTO_CLEAN=0` turns it off. Every cleanup retains blobs referenced by surviving artifacts, and
 paging an artifact does not store it again. It reports the items and bytes it
 removed, the bytes it kept and the corrupt artifacts it found. A surviving
-artifact whose bytes no longer match its name is removed as corrupt; one that
+artifact whose bytes no longer match its name is removed as corrupt (by the
+daily cleanup when it first reads it, by `scopelet clean` always); one that
 is intact but unreadable (a newer schema, a permission) is kept, and no
 original is removed in that pass because the originals it names are unknown.
 `--max-size` then evicts least recently modified items until the cache fits,
 never one modified within the last hour, and removes an original only once no
-surviving artifact names it. Cleanup also removes per-context hook states (`<config>/sessions/`)
+surviving artifact names it. A file that has the name of an item and holds none
+is not counted against the limit: no removal would make room for it. One that is
+too large to be an item is told by its size, any other when it is read. Cleanup also removes per-context hook states (`<config>/sessions/`)
 older than the age limit. Every cleanup, the daily one included, removes only
 files it can recognise by name and content: an item whose name is the hash of
 its bytes (or, for a damaged artifact, which begins as every artifact does), a
 hook state or a waiting change that reads as one, a `last-runs` record, an index
 of an earlier version. A damaged original cannot be told from a user's file: it
-stays, and storing the same bytes again repairs it. `last-clean` is only written
-over a report. Cleanup leaves anything else in these directories alone, apart
+stays, and storing the same bytes again repairs it. `last-clean` and
+`clean-index` are only written over what an earlier pass wrote. Cleanup leaves anything else in these directories alone, apart
 from its aged temporaries in the reserved `.scopelet-write-` namespace (12 alphanumeric
 suffix characters). Legacy `.tmp*` files are left alone because their owner
 cannot be established from the name. An item used after a cleanup listed it is
