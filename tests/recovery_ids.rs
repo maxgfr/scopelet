@@ -308,3 +308,47 @@ fn recovering_a_single_line_original_stores_no_second_copy() {
         assert_eq!(data.records[0].blob.as_deref(), Some(blob.as_str()));
     }
 }
+
+/// A reader copies what it was shown: a line whose overwritten error stands
+/// before `␍` is found by that text, though the original holds other bytes.
+#[test]
+fn a_line_copied_from_a_view_with_its_rewrites_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise = "building\n".repeat(1000);
+    let line = "10%\r\u{1b}[31merror\u{1b}[0m: disk full\r50%\r100% done";
+    let raw = format!("{noise}{line}\n{noise}");
+    let run = |args: &[&str], stdin: &str| -> Vec<u8> {
+        let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("scopelet"))
+            .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+            .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
+            .args(args)
+            .write_stdin(stdin.to_owned())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let view = String::from_utf8(run(&["compress"], &raw)).unwrap();
+    let copied = "error: disk full\u{240d}100% done";
+    assert!(view.contains(copied), "{view}");
+    for find in [
+        vec!["expand", "last", "--find", copied],
+        vec!["expand", "last", "--find", "full\u{240d}1"],
+        vec![
+            "expand",
+            "last",
+            "--find",
+            "FULL\u{240d}[0-9]+%",
+            "--regex",
+            "--ignore-case",
+        ],
+    ] {
+        let found: serde_json::Value = serde_json::from_slice(&run(&find, "")).unwrap();
+        assert_eq!(found["total_records"], 1, "{find:?}: {found}");
+        assert_eq!(found["records"][0]["start_line"], 998, "{find:?}: {found}");
+    }
+    // What was not next to it in the view is not found there.
+    let absent = ["expand", "last", "--find", "50%\u{240d}100%"];
+    let found: serde_json::Value = serde_json::from_slice(&run(&absent, "")).unwrap();
+    assert_eq!(found["total_records"], 0, "{found}");
+}

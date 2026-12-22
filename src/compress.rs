@@ -163,7 +163,7 @@ fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
 }
 
 /// A line as a view shows it, and whether overwritten text was left out.
-fn shown_line(line: &str) -> (Cow<'_, str>, bool) {
+pub(crate) fn shown_line(line: &str) -> (Cow<'_, str>, bool) {
     clean::line_view_keeping(line, |text| {
         if diagnostic(&STRONG, text) {
             Some(0)

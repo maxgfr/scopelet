@@ -244,7 +244,7 @@ omitted_columns body,user                              fields left out of the ro
 
 Text lines are shown as a cleaned display copy (terminal colours and
 carriage-return rewrites removed, but an overwritten error stays, before a
-`␍`); labels stay absolute source lines and
+`␍`, which `expand --find` also finds); labels stay absolute source lines and
 `expand` returns the original bytes. Diagnostics never fold by template, only
 with identical text; other lines that differ only by their numbers fold only
 when the text does not fit. Selection keeps the first and last lines, then the
