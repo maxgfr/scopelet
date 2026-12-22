@@ -2483,11 +2483,15 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
     // Lines the current hunk's header still announces, old and new side.
     let mut left = (usize::MAX, usize::MAX);
     let mut roles = vec![Diff::None; views.len()];
+    // The current hunk's header, and whether its file is a lockfile.
+    let (mut hunk, mut generated) = (0, false);
     let mut i = 0;
     while i < views.len() {
         let view = views[i].as_ref();
+        let unmet = state == State::Hunk && left != (0, 0) && left.0 != usize::MAX;
         roles[i] = if view.starts_with("diff --git ") {
             state = State::Header;
+            generated = view.rsplit(" b/").next().is_some_and(generated_file);
             Diff::File
         } else if commit(view) {
             state = State::Commit;
@@ -2511,10 +2515,12 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
         } else if state == State::Outside && plain(i) {
             roles[i + 1] = Diff::File;
             state = State::Header;
+            generated = false;
             i += 1;
             Diff::File
         } else if state != State::Outside && view.starts_with("@@ ") {
             state = State::Hunk;
+            hunk = i;
             left = hunk_lines(view).unwrap_or((usize::MAX, usize::MAX));
             Diff::Hunk
         } else if state == State::Header
@@ -2556,12 +2562,44 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
             }
             Diff::Context
         } else {
+            if unmet {
+                end_cut_hunk(views, &mut roles[..i], hunk, generated);
+            }
             state = State::Outside;
             Diff::None
         };
         i += 1;
     }
+    if state == State::Hunk && left != (0, 0) && left.0 != usize::MAX {
+        end_cut_hunk(views, &mut roles, hunk, generated);
+    }
     Some(roles)
+}
+
+/// End a hunk that holds fewer lines than its header announces: the diff was
+/// cut (`git diff | head`), and lines of the next command's output that are
+/// indented, or start with a sign, were read as its context and changes. It
+/// ends before a line that reports a failure, and after its last change
+/// with three lines of context. A lockfile's context is hidden with it, so
+/// there more than three lines are none.
+fn end_cut_hunk(views: &[Cow<'_, str>], roles: &mut [Diff], hunk: usize, generated: bool) {
+    let reports = |i: usize| {
+        let said = views[i].trim_start();
+        FAILURE_REPORT.is_match(said) || said.contains("' panicked at ")
+    };
+    let end = (hunk + 1..roles.len())
+        .find(|&i| reports(i))
+        .unwrap_or(roles.len());
+    let changed = (hunk + 1..end)
+        .rfind(|&i| roles[i] == Diff::Change)
+        .unwrap_or(hunk);
+    let context = end - (changed + 1);
+    let kept = if generated && context > GLUE_REACH {
+        0
+    } else {
+        context.min(GLUE_REACH)
+    };
+    roles[changed + 1 + kept..].fill(Diff::None);
 }
 
 /// The old and new line counts of `@@ -a,b +c,d @@`; one when left out. What

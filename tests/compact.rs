@@ -2693,6 +2693,50 @@ fn lockfile_and_generated_diffs_become_one_counted_line() {
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
 }
 
+/// `git diff | head; cargo test`: the hunk announces more lines than it has,
+/// and the indented output behind it was hidden as a lockfile's context.
+#[test]
+fn a_cut_lockfile_hunk_ends_where_the_next_output_begins() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock: String = (0..300)
+        .map(|i| {
+            let name = letters(i);
+            format!("-name = \"{name}-old\"\n+name = \"{name}-new\"\n version = \"1.{i}.0\"\n")
+        })
+        .collect();
+    let diff = format!(
+        "diff --git a/Cargo.lock b/Cargo.lock\nindex 1111111..2222222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,900 +1,900 @@\n{lock}"
+    );
+    let failure = "thread 'main' panicked at src/a.rs:2:5: ledger out of balance";
+    for (said, output) in [
+        (
+            failure,
+            format!("   Finished test profile\n  running 3 tests\n  {failure}\n  error: test failed, to rerun pass --lib\n"),
+        ),
+        (failure, format!("  {failure}\n")),
+        (
+            "ledger_test.go:57: balance = 1041",
+            "--- FAIL: TestLedger (0.00s)\n    ledger_test.go:57: balance = 1041, want 1042\nFAIL\n".into(),
+        ),
+        (
+            "  4 checks done, 1 to review",
+            "  started\n  read 12 files\n  4 checks done, 1 to review\n  wrote report.html\n  bye\n".into(),
+        ),
+    ] {
+        for profile in [None, Some(Profile::Git)] {
+            let text = anchored(dir.path(), &format!("{diff}{output}"), profile, &[]);
+            assert!(text.contains(said), "{said:?} missing in:\n{text}");
+            assert!(
+                text.contains(" file=Cargo.lock changed=+300/-300 omitted\n"),
+                "{text}"
+            );
+        }
+    }
+    // The diff alone, cut: nothing of it comes out of its summary.
+    let text = anchored(dir.path(), &diff, Some(Profile::Git), &[]);
+    assert!(text.lines().count() <= 3, "{text}");
+}
+
 /// A lockfile's section ends where its diff does. The output of the command
 /// run after `git diff` was labelled as the lockfile's and never shown, a
 /// failing test included, however that output is indented.
