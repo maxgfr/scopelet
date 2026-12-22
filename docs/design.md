@@ -229,7 +229,9 @@ is read first from two pipes that are both full depends on the scheduler, so
 any interleaving shown would be a guess presented as a fact. Nor are the streams
 merged, which would change what a redirection means. A command that ends in `2>&1`
 writes one stream and keeps its order, through Scopelet too. A program that cannot start answers as a shell does: 127 (not
-found) or 126 (not executable) and one line on stderr. Failed storage/compression returns captured native bytes; the
+found) or 126 (not executable, or a program for another machine) and one line on
+stderr; an executable script without a `#!` line is run by `/bin/sh`, as
+`execvp` does. Failed storage/compression returns captured native bytes; the
 command is never rerun. Its stdin remains closed, so only noninteractive commands
 belong in this path. The Codex adapter only wraps the shell subset described
 below and skips recognized interactive flags. Claude's adapter

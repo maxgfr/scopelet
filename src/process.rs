@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -268,6 +269,76 @@ fn signal_group(pid: u32, signal: i32) {
     unsafe { libc::kill(-(pid as i32), signal) };
 }
 
+/// Pipes for both outputs, a closed stdin and a process group of its own.
+#[cfg(unix)]
+fn prepare(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+}
+
+/// Start `command`. A script without a `#!` line is run by `/bin/sh`, as
+/// `execvp` and every shell do: Linux refuses to execute it by itself, and a
+/// command that works in a terminal must not fail for being wrapped.
+#[cfg(unix)]
+fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    let refused = match prepare(command).spawn() {
+        Err(error) if error.raw_os_error() == Some(libc::ENOEXEC) => error,
+        started => return started,
+    };
+    let Some(script) = script(command) else {
+        return Err(refused);
+    };
+    let mut shell = Command::new("/bin/sh");
+    shell.arg(script).args(command.get_args());
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        shell.current_dir(directory);
+    }
+    prepare(&mut shell).spawn()
+}
+
+/// The file `command` names, looked up on the PATH as it is to start it;
+/// None when it is not text. A NUL byte in its first line is how shells tell a
+/// program for another machine from a script.
+#[cfg(unix)]
+fn script(command: &Command) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let program = Path::new(command.get_program());
+    let here = command.get_current_dir().unwrap_or(Path::new(""));
+    let path = if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        program.to_owned()
+    } else {
+        let own = command.get_envs().find(|(name, _)| *name == "PATH");
+        let path = match own {
+            Some((_, value)) => value.map(ToOwned::to_owned),
+            None => std::env::var_os("PATH"),
+        }?;
+        std::env::split_paths(&path)
+            .map(|folder| Path::new(".").join(folder).join(program))
+            .find(|file| {
+                std::fs::metadata(here.join(file))
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })?
+    };
+    let mut start = Vec::new();
+    std::fs::File::open(here.join(&path))
+        .ok()?
+        .take(256)
+        .read_to_end(&mut start)
+        .ok()?;
+    let line = start.split(|&b| b == b'\n').next().unwrap_or_default();
+    (!line.contains(&0)).then_some(path)
+}
+
 /// Capture at most `limit` bytes per stream, the first and the last of one
 /// that prints more. The child receives closed stdin.
 ///
@@ -281,19 +352,11 @@ pub fn capture(
     limit: usize,
     cancel: Arc<AtomicBool>,
 ) -> Result<Captured> {
-    use std::os::unix::process::CommandExt;
     ensure!(limit > 0, "capture limit must be positive");
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
     // Any command comes through here, a user's own as well as an adapter's:
     // the error names what could not start; callers add their own advice.
     let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("start {program}"))?;
+    let mut child = spawn(command).with_context(|| format!("start {program}"))?;
     let pid = child.id();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();

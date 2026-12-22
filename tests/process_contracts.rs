@@ -257,6 +257,60 @@ fn large_output_is_captured_at_pipe_speed() {
     );
 }
 
+/// A script without `#!` runs by its path and by its name, as in a shell. The
+/// kernel of Linux refuses it (ENOEXEC) and leaves that to its caller.
+#[test]
+fn a_script_without_an_interpreter_line_is_run_by_the_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin dir");
+    std::fs::create_dir(&bin).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = bin.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let script = write(
+        "plain-script",
+        b"echo \"args: $# $1\"\necho \"var: $PLAIN\" >&2\nexit 5\n",
+    );
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |program: &std::ffi::OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_scopelet"))
+            .env("HOME", home.path())
+            .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+            .env("PATH", &path)
+            .env("PLAIN", "kept")
+            .args(["run", "--auto", "--"])
+            .arg(program)
+            .args(["one two", "-x"])
+            .output()
+            .unwrap()
+    };
+    for program in [script.as_os_str(), "plain-script".as_ref()] {
+        let output = run(program);
+        assert_eq!(output.stdout, b"args: 2 one two\n", "{output:?}");
+        assert_eq!(output.stderr, b"var: kept\n", "{output:?}");
+        assert_eq!(output.status.code(), Some(5));
+    }
+    // The program of another machine is no script.
+    #[cfg(target_os = "linux")]
+    {
+        let foreign = write("foreign", b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        let output = run(foreign.as_os_str());
+        assert_eq!(output.status.code(), Some(126), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot execute binary file"),
+            "{output:?}"
+        );
+    }
+}
+
 /// The documented order: stdout whole, then stderr, unless the command joined
 /// them itself.
 #[test]

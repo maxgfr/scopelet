@@ -490,13 +490,14 @@ fn execute(cli: Cli) -> Result<i32> {
                 // This run stands in for the native command: a program that
                 // cannot start answers as a shell does, on stderr, with 127
                 // (not found) or 126 (not executable), not a JSON error.
-                let reason = match error
-                    .root_cause()
-                    .downcast_ref::<std::io::Error>()
-                    .map(std::io::Error::kind)
-                {
+                let cause = error.root_cause().downcast_ref::<std::io::Error>();
+                let reason = match cause.map(std::io::Error::kind) {
                     Some(std::io::ErrorKind::NotFound) => (127, "command not found"),
                     Some(std::io::ErrorKind::PermissionDenied) => (126, "permission denied"),
+                    #[cfg(unix)]
+                    _ if cause.and_then(std::io::Error::raw_os_error) == Some(libc::ENOEXEC) => {
+                        (126, "cannot execute binary file")
+                    }
                     _ => return Err(error),
                 };
                 say(&format!("scopelet: {}: {}", command[0], reason.1));
