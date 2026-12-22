@@ -243,6 +243,70 @@ fn publish(
     Ok(())
 }
 
+/// Where the latest automatic view of each conversation is recorded, one file
+/// per short context key, and the file of those of no known conversation.
+const LAST_RUNS: &str = "last-runs";
+const NO_SESSION: &str = "none";
+
+/// One automatic compression, as `last` remembers it.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct LastRun {
+    pub artifact: String,
+    /// The program that printed the output, when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// Milliseconds since the Unix epoch; 0 when unknown.
+    #[serde(default)]
+    pub at: u64,
+}
+
+/// Which conversation the view `last` names belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// The one asking.
+    Session,
+    /// Not the one asking, which has recorded none.
+    Other,
+    /// The one asking is not known.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Last {
+    pub run: LastRun,
+    pub whose: Whose,
+}
+
+impl Last {
+    /// One sentence saying which run `last` names: an answer, an empty one
+    /// above all, says nothing before its reader knows of what.
+    pub fn note(&self) -> String {
+        let id = self.run.artifact.split_once(':').map_or("", |(_, h)| h);
+        let output = match &self.run.program {
+            Some(program) => format!("output of `{program}`"),
+            None => "an output of unknown origin".into(),
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let age = match (self.run.at, now.saturating_sub(self.run.at) / 1000) {
+            (0, _) => String::new(),
+            (_, s) if s < 120 => format!(", {s} s ago"),
+            (_, s) if s < 7200 => format!(", {} min ago", s / 60),
+            (_, s) => format!(", {} h ago", s / 3600),
+        };
+        let whose = match self.whose {
+            Whose::Session => "of this session",
+            Whose::Other => "NOT of this session, which has recorded none",
+            Whose::Unknown => "of an unknown session: a parallel one may have recorded it",
+        };
+        format!(
+            "last = {}: {output}{age}, {whose}. Use a view's own ID to read another.",
+            &id[..id.len().min(12)]
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -494,30 +558,93 @@ impl Store {
     /// Record the artifact of the latest automatic compression for
     /// `expand last`. Best effort, atomic: a reader sees a whole ID or none.
     pub fn set_last(&self, artifact: &str) {
-        let write = || -> Result<()> {
+        self.record_last(artifact, None);
+    }
+
+    /// `set_last` that also remembers the program whose output it is, and
+    /// records it for each conversation this process belongs to: hosts work
+    /// side by side in one cache, and the latest view of all is often
+    /// another's.
+    pub fn record_last(&self, artifact: &str, program: Option<&str>) {
+        let write = |path: PathBuf, bytes: &[u8]| -> Result<()> {
             let mut temp = tempfile::Builder::new()
                 .prefix(TEMP_PREFIX)
                 .rand_bytes(12)
                 .tempfile_in(&self.root)?;
-            temp.write_all(artifact.as_bytes())?;
-            temp.persist(self.root.join("last"))?;
+            temp.write_all(bytes)?;
+            temp.persist(path)?;
             Ok(())
         };
-        let _ = write();
+        // The bare reference is what versions up to 1.2 read.
+        let _ = write(self.root.join("last"), artifact.as_bytes());
+        let run = LastRun {
+            artifact: artifact.to_owned(),
+            program: program.map(str::to_owned),
+            at: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        };
+        let Ok(bytes) = serde_json::to_vec(&run) else {
+            return;
+        };
+        let folder = self.root.join(LAST_RUNS);
+        let mut keys = crate::session::current();
+        if keys.is_empty() {
+            keys.push(NO_SESSION.to_owned());
+        }
+        for key in keys {
+            if write(folder.join(&key), &bytes).is_err() && fs::create_dir(&folder).is_ok() {
+                let _ = write(folder.join(&key), &bytes);
+            }
+        }
+    }
+
+    /// What `last` names: the latest automatic view of this conversation when
+    /// it is known and has one, else the latest of the cache.
+    pub fn last(&self) -> Result<Last> {
+        let folder = self.root.join(LAST_RUNS);
+        let read = |path: PathBuf| -> Option<LastRun> {
+            serde_json::from_slice(&read_bounded(&path, 4096).ok()?).ok()
+        };
+        let keys = crate::session::current();
+        let own = keys.iter().filter_map(|key| read(folder.join(key)));
+        let (run, whose) = if let Some(run) = own.max_by_key(|run| run.at) {
+            (run, Whose::Session)
+        } else {
+            let artifact = fs::read_to_string(self.root.join("last"))
+                .context("no automatic compression recorded yet in this cache")?;
+            let run = fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| read(entry.path()))
+                .filter(|run| run.artifact == artifact)
+                .max_by_key(|run| run.at)
+                .unwrap_or(LastRun {
+                    artifact,
+                    program: None,
+                    at: 0,
+                });
+            let whose = if keys.is_empty() {
+                Whose::Unknown
+            } else {
+                Whose::Other
+            };
+            (run, whose)
+        };
+        self.location(&run.artifact)?;
+        Ok(Last { run, whose })
     }
 
     /// The full reference for what a user typed: `artifact:<sha256>` or
     /// `blob:<sha256>`; a bare 64-character hash (an artifact first); a
     /// unique prefix of at least 8 hex characters, bare or behind its type
-    /// (`blob:03f71fe1942b`, as the journal records it); or `last`, the
-    /// artifact of the latest automatic compression.
+    /// (`blob:03f71fe1942b`, as the journal records it); or `last` (see
+    /// `Store::last`).
     pub fn resolve(&self, text: &str) -> Result<String> {
         let text = text.trim();
         if text == "last" {
-            let id = fs::read_to_string(self.root.join("last"))
-                .context("no automatic compression recorded yet in this cache")?;
-            self.location(&id)?;
-            return Ok(id);
+            return Ok(self.last()?.run.artifact);
         }
         let mut kinds: &[(&str, &str)] = &[("artifact", "artifacts"), ("blob", "blobs")];
         let mut hash = text;
@@ -667,6 +794,22 @@ impl Store {
             if item.file_type()?.is_file() {
                 let name = item.file_name().to_string_lossy().into_owned();
                 report.reaped(reap_temporary(&item, &name, now, age)?);
+            }
+        }
+        // What each conversation last recorded names an artifact, no more: a
+        // record is of no use once that artifact can be gone by age.
+        for item in fs::read_dir(self.root.join(LAST_RUNS))
+            .into_iter()
+            .flatten()
+        {
+            let item = item?;
+            let name = item.file_name();
+            let ours = name.to_str().is_some_and(|n| {
+                n == NO_SESSION
+                    || n.len() == crate::session::PREFIX && n.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if ours && item.file_type()?.is_file() && aged(item.metadata()?.modified()?) {
+                fs::remove_file(item.path())?;
             }
         }
         // The offset indexes earlier versions cached are no longer read.

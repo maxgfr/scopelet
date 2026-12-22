@@ -5,7 +5,11 @@
 use crate::{integration::Preference, store::digest};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, sync::LazyLock};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+};
 
 /// Outputs remembered per context; the oldest are forgotten first.
 pub const MAX_SEEN: usize = 512;
@@ -174,6 +178,40 @@ pub fn key(session: &str, agent: Option<&str>) -> String {
 /// The hash prefix by which a context or an output is remembered.
 pub fn short(hash: &str) -> &str {
     &hash[..PREFIX.min(hash.len())]
+}
+
+/// Conversations a hook or a wrapped run was told it works for.
+static ENTERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// This process works for the context `key` (or a prefix of it, at least
+/// `PREFIX` characters): `current` names it from now on.
+pub fn enter(key: &str) {
+    if let Ok(mut entered) = ENTERED.lock() {
+        entered.push(short(key).to_ascii_lowercase());
+    }
+}
+
+/// Short keys of the conversations this process belongs to: those it was told
+/// of, and the ones whose id the host puts in the environment of the commands
+/// it runs (Claude Code's session, Codex's thread and root session), which is
+/// how a recovery typed by the agent is known to be of the same conversation
+/// as the hook that wrote the view.
+pub fn current() -> Vec<String> {
+    let mut keys = ENTERED.lock().map(|k| k.clone()).unwrap_or_default();
+    for name in [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+    ] {
+        if let Ok(session) = std::env::var(name)
+            && !session.is_empty()
+        {
+            keys.push(short(&key(&session, None)).to_owned());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 fn folder() -> Result<PathBuf> {

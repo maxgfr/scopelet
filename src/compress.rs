@@ -535,9 +535,10 @@ pub fn automatic_read<'a>(
     files: &[(String, usize)],
 ) -> Cow<'a, [u8]> {
     let shape = Shape::of(profile, budget);
-    let (output, decision) =
-        automatic_with(bytes, shape, anchors, files, || Store::open(path.clone()))
-            .unwrap_or_else(|_| (Cow::Borrowed(bytes), Decision::unchanged(Reason::Error)));
+    let (output, decision) = automatic_with(bytes, shape, program, anchors, files, || {
+        Store::open(path.clone())
+    })
+    .unwrap_or_else(|_| (Cow::Borrowed(bytes), Decision::unchanged(Reason::Error)));
     if !bytes.is_empty() {
         crate::events::record(
             path,
@@ -569,7 +570,7 @@ pub fn automatic_decision<'a>(
     profile: Option<crate::commands::Profile>,
     budget: Option<usize>,
 ) -> Result<(Cow<'a, [u8]>, Decision)> {
-    automatic_with(bytes, Shape::of(profile, budget), &[], &[], || {
+    automatic_with(bytes, Shape::of(profile, budget), None, &[], &[], || {
         Store::open(path)
     })
 }
@@ -577,6 +578,7 @@ pub fn automatic_decision<'a>(
 fn automatic_with<'a>(
     bytes: &'a [u8],
     shape: Shape,
+    program: Option<&str>,
     anchors: &[String],
     files: &[(String, usize)],
     store: impl FnOnce() -> Result<Store>,
@@ -681,7 +683,7 @@ fn automatic_with<'a>(
     // The artifact names the original blob instead of storing every record a
     // second time.
     let (artifact, blob) = store_original(&store, bytes, format)?;
-    store.set_last(&artifact);
+    store.record_last(&artifact, program);
     identify(&mut result, &artifact);
     ensure!(
         result.len() <= shape.budget,
@@ -751,7 +753,7 @@ pub fn repeat_recorded(
     let format = Parsed::detected(text.to_owned()).format();
     let store = Store::open(path.clone()).ok()?;
     let (artifact, blob) = store_original(&store, bytes, format).ok()?;
-    store.set_last(&artifact);
+    store.record_last(&artifact, program);
     let marker = repeat_marker(short_id(&artifact), clean::line_count(text)).into_bytes();
     crate::events::record(
         path,

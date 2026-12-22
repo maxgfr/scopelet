@@ -152,7 +152,9 @@ enum Cmd {
     /// Recover an immutable snapshot or page a saved result.
     Expand {
         /// artifact:<sha256> or blob:<sha256>, a bare hash, a unique prefix of
-        /// at least 8 hex characters, or last (the latest automatic view).
+        /// at least 8 hex characters, or last (the latest automatic view of
+        /// this session when the host names it, else of the cache; a note
+        /// says which).
         id: String,
         /// Search literal text in immutable originals; repeat for alternatives.
         #[arg(long, conflicts_with_all = ["raw", "manifest", "start", "end"])]
@@ -483,6 +485,9 @@ fn execute(cli: Cli) -> Result<i32> {
         let stderr: &'static [u8] = result.stderr.leak();
         let streams = [(stdout, false), (stderr, true)];
         let written = pass_through_on_panic(streams.to_vec(), note.clone(), code);
+        if let Some(key) = session {
+            scopelet::session::enter(key);
+        }
         // The hook context's prompt anchors, then the terms the command names.
         let mut anchors: Vec<String> = session
             .as_deref()
@@ -828,7 +833,27 @@ fn execute(cli: Cli) -> Result<i32> {
                 (1024..=1024 * 1024).contains(&max_bytes),
                 "max_bytes must be 1024..1048576"
             );
-            let id = store.resolve(&id)?;
+            // Parallel sessions share a cache: an answer about `last` says
+            // which run it read, inside the byte budget of the view.
+            let note = match id.trim() {
+                "last" => Some(store.last()?),
+                _ => None,
+            };
+            let id = match &note {
+                Some(last) => last.run.artifact.clone(),
+                None => store.resolve(&id)?,
+            };
+            let note = note.map(|last| last.note());
+            let max_bytes = match &note {
+                Some(note) => max_bytes - serde_json::to_vec(note)?.len() - 16,
+                None => max_bytes,
+            };
+            let show = |mut view: render::View| {
+                if let Some(note) = &note {
+                    view.notes.insert(0, note.clone());
+                }
+                print(&view)
+            };
             let how = if !find.is_empty() {
                 "find"
             } else if raw {
@@ -850,7 +875,7 @@ fn execute(cli: Cli) -> Result<i32> {
                         context,
                         source.as_deref(),
                     )?;
-                    return print(&scopelet::recovery::render(
+                    return show(scopelet::recovery::render(
                         &data, &store, max_bytes, offset,
                     )?);
                 }
@@ -869,6 +894,9 @@ fn execute(cli: Cli) -> Result<i32> {
                 // Expansion is use: keep the item out of the next age-based cleanup.
                 store.touch(&id);
                 if raw {
+                    if let Some(note) = &note {
+                        say(note);
+                    }
                     std::io::stdout().write_all(&bytes)?;
                     return Ok(());
                 }
@@ -876,14 +904,18 @@ fn execute(cli: Cli) -> Result<i32> {
                     let data = store.dataset(&id)?;
                     if manifest {
                         let schema = scopelet::store::artifact_schema(&bytes)?;
-                        print(&manifest_view(&data, max_bytes, schema)?)?;
+                        let mut value = manifest_view(&data, max_bytes, schema)?;
+                        if let (Some(note), Some(notes)) = (&note, value["notes"].as_array_mut()) {
+                            notes.insert(0, json!(note));
+                        }
+                        print(&value)?;
                     } else {
                         ensure!(
                             start.is_none() && end.is_none(),
                             "line ranges require a blob reference"
                         );
                         // The dataset is already stored under this id; do not write it again.
-                        print(&render::render_stored(
+                        show(render::render_stored(
                             &data,
                             id.clone(),
                             Mode::Default,

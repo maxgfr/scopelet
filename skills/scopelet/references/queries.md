@@ -110,7 +110,10 @@ scopelet expand last --manifest            # the latest automatic compression
 
 A reference is `artifact:HASH`, `blob:HASH`, a bare 64-character hash (the
 artifact when both exist), a unique prefix of at least 8 hex characters (an
-ambiguous prefix fails with the number of matches) or `last`. Use the returned
+ambiguous prefix fails with the number of matches) or `last`: the latest view of
+this session when the host names it, else of the whole cache. The first of the
+`notes` says which run that is; when it is not the one meant, use the ID of the
+view's own header. Use the returned
 `next_offset`, not an inferred page size; `--offset` cannot be combined with
 `--start`/`--end`. A blob is paged by lines: when the requested lines do not
 all fit, the view shows the first ones and `next_start` names the line to pass

@@ -324,8 +324,17 @@ No local freshness check is implied by explicit recovery.
 reference, a bare 64-character hash (an artifact before a blob), a unique
 prefix of at least 8 hex characters (an ambiguous one fails with the number of
 candidates), or `last`. Each accepted automatic compression atomically
-records its artifact in `<cache>/last`; with concurrent hosts it names the
-latest write. A blob is paged by lines: when the requested lines do not fit,
+records its artifact in `<cache>/last` and, with the program's bare name and the
+time, in `<cache>/last-runs/KEY` for each conversation the process belongs to:
+the one its hook event or `run --session` names, and those whose id the host
+puts in the environment of its commands (`CLAUDE_CODE_SESSION_ID`,
+`CODEX_THREAD_ID`, `CODEX_SESSION_ID`). `KEY` is the first 16 hex characters of
+the id's hash, or `none`. `last` is then the latest view of the conversation that
+asks; when that is unknown, or has recorded none, it is the latest of the cache.
+Since that one may be a parallel session's, every answer about `last` starts its
+`notes` (stderr with `--raw`) with the run it read, its program and age, and
+whether it is of this session: an empty search of another run never looks like a
+complete answer about this one. A blob is paged by lines: when the requested lines do not fit,
 the view holds the first lines that do and `next_start`; only a single line
 larger than the budget remains a `blocked_record`. `--offset` pages records
 and conflicts with a line range instead of being ignored. Marking an item as

@@ -1220,6 +1220,11 @@ pub fn hook_stdin(agent: Agent, cache: Option<PathBuf>) -> Result<Value> {
 }
 fn hook(agent: Agent, event: &Value, cache: Cache<'_>) -> Result<Value> {
     let mode = preference()?;
+    // `expand last` belongs to the session: a subagent's commands carry its
+    // session's id in their environment, not its own.
+    if let Some(session) = event["session_id"].as_str().filter(|s| !s.is_empty()) {
+        crate::session::enter(&crate::session::key(session, None));
+    }
     if agent == Agent::Opencode {
         return opencode(event, mode, cache);
     }

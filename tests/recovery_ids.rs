@@ -352,3 +352,98 @@ fn a_line_copied_from_a_view_with_its_rewrites_is_found() {
     let found: serde_json::Value = serde_json::from_slice(&run(&absent, "")).unwrap();
     assert_eq!(found["total_records"], 0, "{found}");
 }
+
+/// Parallel sessions share one cache. `last` once named the latest view of
+/// them all: a search of it answered `total_records: 0` with a complete scan
+/// about another session's output.
+#[test]
+fn last_belongs_to_the_session_that_asks() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    let scopelet = |session: Option<(&str, &str)>, args: &[&str]| {
+        let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("scopelet"));
+        command
+            .env("HOME", home.path())
+            .env("SCOPELET_CACHE_DIR", &cache)
+            .env("SCOPELET_CONFIG_DIR", home.path().join("config"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CODEX_SESSION_ID")
+            .args(args);
+        if let Some((name, id)) = session {
+            command.env(name, id);
+        }
+        command
+    };
+    let claude = |session: &str, tool: &str, raw: &str| {
+        let event = serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": session,
+            "tool_input": {"command": format!("{tool} build")},
+            "tool_response": {"stdout": raw, "stderr": "", "interrupted": false, "isImage": false},
+        });
+        let output = scopelet(None, &["hook", "claude"])
+            .write_stdin(event.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("[scopelet v5 "),
+            "{output:?}"
+        );
+    };
+    let find = |session: Option<(&str, &str)>, extra: &[&str]| {
+        let args = [&["expand", "last"][..], extra].concat();
+        json(&scopelet(session, &args).output().unwrap())
+    };
+    let first = log(500) + "alpha marker\n";
+    let second = log(700) + "beta marker\n";
+    claude("s-1", "make", &first);
+    claude("s-2", "ninja", &second);
+
+    let one = Some(("CLAUDE_CODE_SESSION_ID", "s-1"));
+    let two = Some(("CLAUDE_CODE_SESSION_ID", "s-2"));
+    for (session, marker, program) in [
+        (one, "alpha marker", "`make`"),
+        (two, "beta marker", "`ninja`"),
+    ] {
+        let found = find(session, &["--find", marker]);
+        assert_eq!(found["total_records"], 1, "{found}");
+        let note = found["notes"][0].as_str().unwrap();
+        assert!(note.contains(program), "{note}");
+        assert!(note.contains(", of this session."), "{note}");
+        let manifest = find(session, &["--manifest"]);
+        assert_eq!(manifest["notes"][0].as_str().unwrap()[..20], note[..20]);
+    }
+    // A session that recorded nothing, and a caller of no known session, are
+    // told whose output the latest view is.
+    for (session, says) in [
+        (
+            Some(("CLAUDE_CODE_SESSION_ID", "s-3")),
+            "NOT of this session",
+        ),
+        (None, "of an unknown session"),
+    ] {
+        let found = find(session, &["--find", "alpha marker", "--max-bytes", "1024"]);
+        assert_eq!(found["total_records"], 0, "{found}");
+        let note = found["notes"][0].as_str().unwrap();
+        assert!(note.contains(says) && note.contains("`ninja`"), "{note}");
+        assert!(serde_json::to_vec(&found).unwrap().len() <= 1024, "{found}");
+    }
+    let raw = scopelet(None, &["expand", "last", "--raw"])
+        .output()
+        .unwrap();
+    assert!(raw.stdout.starts_with(b"{\"schema_version\":2"), "{raw:?}");
+    assert!(String::from_utf8_lossy(&raw.stderr).starts_with("last = "));
+
+    // Codex names the thread in the environment of the command it wraps and
+    // of the recovery that follows.
+    let script = home.path().join("noise.txt");
+    std::fs::write(&script, log(900) + "gamma marker\n").unwrap();
+    let codex = Some(("CODEX_THREAD_ID", "t-1"));
+    let run = scopelet(codex, &["run", "--auto", "--", "cat"])
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(run.stdout.starts_with(b"[scopelet v5 "), "{run:?}");
+    assert_eq!(find(codex, &["--find", "gamma marker"])["total_records"], 1);
+    assert_eq!(find(one, &["--find", "alpha marker"])["total_records"], 1);
+}
