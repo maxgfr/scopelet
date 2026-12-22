@@ -188,7 +188,7 @@ def measure(binary, out, warmups, repetitions):
                 case['pending_facts'] = pending[name]
             for state in ('cold', 'warm'):
                 cache = root / f'{name}-{state}'
-                samples, output = [], b''
+                samples, checks, output = [], [], b''
                 for rep in range(-warmups, repetitions):
                     if state == 'cold':
                         shutil.rmtree(cache, ignore_errors=True)
@@ -203,16 +203,25 @@ def measure(binary, out, warmups, repetitions):
                     if rep >= 0 or result.timed_out:
                         samples.append({'seconds': elapsed, 'output_bytes': len(output), 'exit_code': result.returncode,
                                         'sha256': hashlib.sha256(output).hexdigest(), 'timed_out': result.timed_out})
+                        # Each measured output, before a cold run clears what
+                        # it stored: one good output says nothing of the others.
+                        text = output.decode(errors='replace')
+                        visible = [fact in text for fact in facts]
+                        exact, recovered = recovery(binary, cache, output, original)
+                        available = [v or bool(recovered and source_form(fact).encode() in recovered)
+                                     for v, fact in zip(visible, facts)]
+                        checks.append((visible, available, exact))
+                        samples[-1]['original_byte_roundtrip_verified'] = exact
                     if result.timed_out:
                         break
-                visible = [fact in output.decode(errors='replace') for fact in facts]
-                exact, recovered = recovery(binary, cache, output, original)
+                # A fact counts when every output has it.
+                visible, available = ([all(column) for column in zip(*(check[i] for check in checks))] for i in (0, 1))
                 case['states'][state] = {
                     **summarize(samples), 'samples': samples, 'output_bytes': len(output),
                     'byte_reduction_percent': 100 * (1 - len(output) / len(original)),
                     'facts_visible': visible,
-                    'facts_available_after_recovery': [v or bool(recovered and source_form(fact).encode() in recovered) for v, fact in zip(visible, facts)],
-                    'original_byte_roundtrip_verified': exact}
+                    'facts_available_after_recovery': available,
+                    'original_byte_roundtrip_verified': all(check[2] for check in checks)}
                 if name in pending:
                     case['states'][state]['pending_facts_visible'] = [
                         fact in output.decode(errors='replace') for fact in pending[name]]

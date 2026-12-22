@@ -104,6 +104,29 @@ class ContentTests(unittest.TestCase):
         self.assertEqual([p.split(':')[0] for p in problems], ['hidden/cold', 'broken/warm', 'broken/warm', 'broken/warm'])
         self.assertIn('non-zero exit', problems[1])
 
+    def test_every_measured_output_is_checked_not_only_the_last(self):
+        # Exit 0 each time; the first output is empty, the next ones whole.
+        original = b'ERROR 42\n'
+        with tempfile.TemporaryDirectory() as temp, patch('builtins.print'), \
+                patch.object(content, 'fixtures', return_value={'tiny': (original, ['ERROR 42'])}):
+            binary = Path(temp) / 'binary'
+            calls = Path(temp) / 'calls'
+            binary.write_text(f"""#!/bin/sh
+[ "$1" = --version ] && exec echo scopelet 0.0.0
+echo x >> '{calls}'
+[ "$(wc -l < '{calls}')" -eq 1 ] || exec cat
+""")
+            binary.chmod(0o755)
+            report = content.measure(binary, Path(temp) / 'out', 0, 2)
+        states = report['cases']['tiny']['states']
+        self.assertEqual([s['output_bytes'] for s in states['cold']['samples']], [0, len(original)])
+        self.assertEqual(content.failures(report), [
+            'tiny/cold: original bytes did not round-trip',
+            'tiny/cold: a fact is missing from the view',
+            'tiny/cold: a fact is missing even after recovery'])
+        self.assertEqual([s['original_byte_roundtrip_verified'] for s in states['cold']['samples']], [False, True])
+        self.assertTrue(states['warm']['original_byte_roundtrip_verified'])
+
     def test_a_hung_binary_is_a_failed_run_kept_in_the_report(self):
         started = []
         real = subprocess.run
