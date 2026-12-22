@@ -266,7 +266,9 @@ starting with search. It streams those operations while retaining every source
 snapshot, original scan order, exclusions and limits. JSONL parsing completes
 before a result or a deferred grouping error is exposed. Other compositions use
 the materialized pipeline. Searches compile once, retain record-wide `all`
-semantics and preserve multiline matches. No index substitutes for source-hash
+semantics and preserve multiline matches (a match of blank lines alone selects
+those lines; an empty one belongs to a line only when it is in it, so `^$`
+selects empty lines). No index substitutes for source-hash
 verification or certifies an unvisited source.
 
 Automatic compression prepares a view before opening storage. Rejected views,

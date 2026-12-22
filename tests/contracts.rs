@@ -416,6 +416,49 @@ fn regex_line_anchors_preserve_crlf_bytes() {
 }
 
 #[test]
+fn a_regex_that_can_match_nothing_selects_the_lines_grep_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+    for end in ["\n", "\r\n"] {
+        let text = ["alpha", "", "beta", "  ", "", "gamma"].join(end) + end;
+        let full = ["alpha", "beta"].join(end) + end;
+        for (text, pattern, lines) in [
+            (&text, "^$", &[2, 5][..]),
+            (&text, r"^\s*$", &[2, 4, 5]),
+            (&text, "^(beta)?$", &[2, 3, 5]),
+            (&text, "a$|^$", &[1, 2, 3, 5, 6]),
+            (&text, "x*", &[1, 2, 3, 4, 5, 6]),
+            (&text, "$", &[1, 2, 3, 4, 5, 6]),
+            // No empty line: nothing, not the whole text.
+            (&full, "^$", &[]),
+            (&full, r"^\s*$", &[]),
+        ] {
+            let mut data = Dataset::default();
+            let raw = text.clone().into_bytes();
+            sources::ingest(&mut data, &store, "f", raw, None, Format::Text).unwrap();
+            pipeline::apply(
+                &mut data,
+                &[Operation::Search {
+                    patterns: vec![pattern.into()],
+                    all: false,
+                    regex: true,
+                    ignore_case: false,
+                    context: 0,
+                }],
+            )
+            .unwrap();
+            // Neighbouring matches are one window.
+            let found: Vec<usize> = data
+                .records
+                .iter()
+                .flat_map(|r| r.start_line.unwrap()..=r.end_line.unwrap())
+                .collect();
+            assert_eq!(found, lines, "{pattern:?} with {end:?}");
+        }
+    }
+}
+
+#[test]
 fn cleanup_retains_old_blob_referenced_by_recent_artifact() {
     use std::time::{Duration, SystemTime};
     let dir = tempfile::tempdir().unwrap();
