@@ -854,3 +854,54 @@ fn old_readonly_cache_without_markers_remains_readable() {
     }
     assert_eq!(result.unwrap(), b"immutable original\n");
 }
+
+/// Runs `args` in `dir` with a cache outside of what they read.
+fn in_project(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    cli()
+        .current_dir(dir.join("project"))
+        .arg("--cache-dir")
+        .arg(dir.join("cache"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// JSON cut inside a string, behind the backslash of an escape.
+const CUT: [(&[u8], &str); 3] = [
+    (b"\"\\", "json"),
+    (b"{\"a\":\"b\\", "json"),
+    (b"{\"a\":1}\n{\"b\":\"\\", "jsonl"),
+];
+
+/// It is an error with a message, like any other invalid JSON.
+#[test]
+fn a_query_of_json_cut_inside_an_escape_is_a_structured_error() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("project")).unwrap();
+    for (raw, format) in CUT {
+        fs::write(dir.path().join("project/bad.json"), raw).unwrap();
+        let args = ["query", "--file", "bad.json", "--format", format];
+        let output = in_project(dir.path(), &args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).expect("a JSON error");
+        assert!(error["error"].as_str().unwrap().contains("JSON"), "{error}");
+    }
+}
+
+/// A run keeps its command's status and says that the output did not parse.
+#[test]
+fn a_run_that_prints_json_cut_inside_an_escape_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("project")).unwrap();
+    for (raw, format) in CUT {
+        fs::write(dir.path().join("project/bad.json"), raw).unwrap();
+        let args = ["run", "--format", format, "--", "cat", "bad.json"];
+        let output = in_project(dir.path(), &args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let view: Value = serde_json::from_slice(&output.stdout).expect("not the native output");
+        assert_eq!(view["exit_code"], 0);
+        let error = view["parse_error"].as_str().unwrap();
+        assert!(error.contains("JSON"), "{error}");
+    }
+}

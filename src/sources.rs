@@ -349,7 +349,8 @@ pub fn ingest(
 }
 
 /// Members of the objects of a valid JSON text, repeated keys included: each
-/// has the only `:` that JSON writes outside a string.
+/// has the only `:` that JSON writes outside a string. Any other text gives a
+/// number that means nothing: it is read before the parser refuses it.
 pub(crate) fn members_written(text: &str) -> usize {
     let bytes = text.as_bytes();
     let (mut found, mut i) = (0, 0);
@@ -365,7 +366,8 @@ pub(crate) fn members_written(text: &str) -> usize {
             if bytes[i - 1] == b'"' {
                 break;
             }
-            i += 1;
+            // A text cut here ends behind its backslash.
+            i = bytes.len().min(i + 1);
         }
     }
     found
