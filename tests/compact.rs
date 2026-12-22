@@ -1838,6 +1838,40 @@ fn lockfile_and_generated_diffs_become_one_counted_line() {
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
 }
 
+/// A lockfile's section ends where its diff does. The output of the command
+/// run after `git diff` was labelled as the lockfile's and never shown, a
+/// failing test included, however that output is indented.
+#[test]
+fn output_after_a_lockfile_diff_is_not_part_of_it() {
+    let diff = "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/Cargo.lock b/Cargo.lock\nindex 1111111..2222222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,3 +1,3 @@\n name\n-version = 1\n+version = 2\n end\n";
+    for (gap, failure) in [
+        ("", "error: test auth_expires failed at src/auth.rs:42:5"),
+        ("\n", "   \u{d7} auth > error: expires at src/auth.ts:42:5"),
+        ("", "- error: expires at src/auth.ts:42:5"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = format!(
+            "{diff}{gap}{}{failure}\n{}",
+            distinct_lines(500),
+            distinct_lines(500)
+        );
+        // Straight after the hunk too: indentation is no diff context.
+        let indented = format!("{diff}{gap}{failure}\n{}", distinct_lines(1000));
+        for raw in [raw, indented] {
+            for profile in [None, Some(Profile::Git), Some(Profile::Tests)] {
+                let text = anchored(dir.path(), &raw, profile, &[]);
+                assert!(text.contains(failure), "{profile:?} {gap:?}:\n{text}");
+                let end = 16 + gap.len();
+                assert!(
+                    text.contains(&format!("8-{end} file=Cargo.lock changed=+1/-1 omitted\n")),
+                    "{text}"
+                );
+                assert_eq!(original(dir.path(), &text), raw.as_bytes());
+            }
+        }
+    }
+}
+
 /// When the real files do not all fit, the densest changes come first: a
 /// file of nothing but changes between two files whose changes sit among
 /// context is no longer the one left out.

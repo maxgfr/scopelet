@@ -1824,6 +1824,8 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
         })
     };
     let mut state = State::Outside;
+    // Lines the current hunk's header still announces, old and new side.
+    let mut left = (usize::MAX, usize::MAX);
     let mut roles = vec![Diff::None; views.len()];
     let mut i = 0;
     while i < views.len() {
@@ -1857,6 +1859,7 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
             Diff::File
         } else if state != State::Outside && view.starts_with("@@ ") {
             state = State::Hunk;
+            left = hunk_lines(view).unwrap_or((usize::MAX, usize::MAX));
             Diff::Hunk
         } else if state == State::Header
             && [
@@ -1879,11 +1882,22 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
             .any(|p| view.starts_with(p))
         {
             Diff::Meta
-        } else if state == State::Hunk && (view.starts_with('+') || view.starts_with('-')) {
+        } else if state == State::Hunk && left.1 > 0 && view.starts_with('+') {
+            left.1 -= 1;
+            Diff::Change
+        } else if state == State::Hunk && left.0 > 0 && view.starts_with('-') {
+            left.0 -= 1;
             Diff::Change
         } else if state == State::Hunk
-            && (view.is_empty() || view.starts_with(' ') || view.starts_with('\\'))
+            && (view.is_empty()
+                || view.starts_with('\\')
+                || (view.starts_with(' ') && left != (0, 0)))
         {
+            // A blank line may also separate a finished hunk from the next
+            // commit; an indented one after it is another program's output.
+            if !view.starts_with('\\') {
+                left = (left.0.saturating_sub(1), left.1.saturating_sub(1));
+            }
             Diff::Context
         } else {
             state = State::Outside;
@@ -1892,6 +1906,21 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
         i += 1;
     }
     Some(roles)
+}
+
+/// The old and new line counts of `@@ -a,b +c,d @@`; one when left out. What
+/// follows a hunk's last line belongs to whatever printed next, however it
+/// is indented.
+fn hunk_lines(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.strip_prefix("@@ ")?.split(' ');
+    let mut count = |sign: char| -> Option<usize> {
+        let range = ranges.next()?.strip_prefix(sign)?;
+        match range.split_once(',') {
+            Some((_, lines)) => lines.parse().ok(),
+            None => range.parse::<usize>().ok().map(|_| 1),
+        }
+    };
+    Some((count('-')?, count('+')?))
 }
 
 /// Lockfiles and generated or minified files: their diff is churn, not
@@ -1934,16 +1963,18 @@ impl DiffSection {
 }
 
 /// The `diff --git` sections of a record classified by `diff_roles`. A
-/// section ends at the next file header or commit.
+/// section ends at the next file header or commit, or where the diff does:
+/// the output of a command run after `git diff` is no part of its last file.
 fn diff_sections(views: &[Cow<'_, str>], roles: &[Diff]) -> Vec<DiffSection> {
     let mut sections: Vec<DiffSection> = Vec::new();
     for (i, view) in views.iter().enumerate() {
+        if matches!(roles[i], Diff::File | Diff::None)
+            && let Some(last) = sections.last_mut()
+            && last.end == usize::MAX
+        {
+            last.end = i;
+        }
         if roles[i] == Diff::File {
-            if let Some(last) = sections.last_mut()
-                && last.end == usize::MAX
-            {
-                last.end = i;
-            }
             if let Some(rest) = view.strip_prefix("diff --git ") {
                 let path = rest
                     .rsplit_once(" b/")
