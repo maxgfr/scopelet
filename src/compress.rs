@@ -1437,6 +1437,25 @@ fn text_units<'a>(
             }
         }
     }
+    // They count even where every match is a diagnostic too (a search for
+    // `error`), and a few stand for many of one kind.
+    let mut unread = Bits::new(n);
+    if kind.search {
+        let at: Vec<usize> = (0..n)
+            .filter(|&i| first[i] as usize == i && SEARCH_ERROR.is_match(&views[i]))
+            .collect();
+        let lines: Vec<Lead<'_>> = at
+            .iter()
+            .map(|&i| Lead::of(&views[i], views[i].rsplit(": ").next().unwrap_or("")))
+            .collect();
+        for (i, _) in at
+            .into_iter()
+            .zip(leads(&lines, limit / LEAD_SHARE))
+            .filter(|&(_, led)| led)
+        {
+            unread.set(i);
+        }
+    }
     for (i, &origin) in first.iter().enumerate() {
         for flags in [
             &mut strong,
@@ -1444,6 +1463,7 @@ fn text_units<'a>(
             &mut zeros,
             &mut trivial,
             &mut phrases,
+            &mut unread,
         ] {
             if flags.get(origin as usize) {
                 flags.set(i);
@@ -1796,7 +1816,7 @@ fn text_units<'a>(
             (i, j, j + 1 - i, true, nearby.any(i..=j), rewritten)
         };
         let odd = odd_slots.contains(&(slot as u32)) && !reading && !kind.install;
-        let priority = if first_line == 0 || last + 1 == n {
+        let priority = if first_line == 0 || last + 1 == n || unread.get(i) {
             4
         } else if results.get(i) {
             if passed.get(i) { 1 } else { 3 }
@@ -2345,6 +2365,13 @@ fn search_totals(data: &Dataset) -> HashMap<String, usize> {
     }
     totals
 }
+
+/// What a search says of itself in the middle of its results: a place it could
+/// not read, so matches may be missing.
+static SEARCH_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:[^ :]*/)?(?:[efz]?grep|rg|ugrep|ag|ack|fd|find|ls|tree|git): [^ ]")
+        .unwrap()
+});
 
 /// The lines of a search shown first, and the others: each file's first and
 /// last match, its anchored matches and then its earliest, up to

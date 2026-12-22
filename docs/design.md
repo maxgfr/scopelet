@@ -713,7 +713,11 @@ or `PATH-` prefix, line a+k being the k-th. The path is metadata, the rest of
 each line source bytes. Each file's first and last match, its anchored matches
 and then its earliest, up to five, rank before any file's other matches, which
 fill only leftover budget; a file's first block counts its matches not shown
-as `more=N`. A range block never runs from one file into the next. A context
+as `more=N`. A line the search prints about itself (`grep: keys: Permission
+denied`, `rg: ...`, `find: ...`) says that matches may be missing: it ranks with the
+first and last lines, even among matches that are all diagnostics (a search for
+`error`), a few standing for many of one kind and within a quarter of the
+budget. A range block never runs from one file into the next. A context
 line belongs to a file only when a match of the search names that file, and a
 time of day (`2026-12-01 07:00:12`) is not a `path:N:`: a log line stays whole.
 

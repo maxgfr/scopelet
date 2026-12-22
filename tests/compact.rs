@@ -1061,6 +1061,41 @@ fn files_a_search_could_not_read_do_not_hide_its_match() {
     assert!(text.contains("config.toml:12:listen_port = 8443"), "{text}");
 }
 
+/// Every match of a search for `error` is a diagnostic: the line that says a
+/// place could not be read, so that matches may be missing, once went last.
+#[test]
+fn a_search_for_errors_still_says_what_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let matches = |from: usize| -> String {
+        (from..from + 300)
+            .map(|i| {
+                let w = letters(i);
+                format!(
+                    "src/{w}.rs:{}:    return Err(error(\"{w} failed\"));\n",
+                    i + 3
+                )
+            })
+            .collect()
+    };
+    for said in [
+        "grep: /srv/private/keys: Permission denied",
+        "rg: ./private: Permission denied (os error 13)",
+        "find: ‘/root’: Permission denied",
+    ] {
+        let raw = format!("{}{said}\n{}", matches(100), matches(400));
+        let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+        assert!(text.contains(said), "{text}");
+        // Many of them leave the matches their room.
+        let many: String = (100..400)
+            .map(|i| format!("grep: /srv/{}/keys: Permission denied\n", letters(i)))
+            .collect();
+        let raw = format!("{}{said}\n{many}{}", matches(100), matches(400));
+        let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+        assert!(text.contains(": Permission denied"), "{text}");
+        assert!(text.matches("return Err(").count() > 40, "{text}");
+    }
+}
+
 #[test]
 fn diagnostic_vocabulary_and_frames_survive_noise() {
     let dir = tempfile::tempdir().unwrap();
