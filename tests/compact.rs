@@ -542,6 +542,101 @@ fn the_odd_number_among_similar_lines_is_shown() {
     }
 }
 
+/// A value many lines have is as telling as a rare one when most lines have
+/// another: one fold once spoke for the 86 jobs that failed.
+#[test]
+fn a_failing_value_is_shown_however_many_lines_have_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for failing in [1, 86, 299] {
+        // Spread over the text, never on its first or last line.
+        let raw: String = (0..600)
+            .map(|i| {
+                let status = u8::from(
+                    i % 599 != 0 && (i * failing + 300) / 600 != ((i + 1) * failing + 300) / 600,
+                );
+                format!("job {i} finished with status {status}\n")
+            })
+            .collect();
+        let count = raw.matches("status 1").count();
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        assert!(output.contains(" finished with status 1\n"), "{output}");
+        assert!(output.contains(" finished with status 0\n"), "{output}");
+        if count > 1 {
+            assert!(output.contains(&format!(" similar={count} ")), "{output}");
+        }
+        assert!(output.lines().count() <= 5, "{output}");
+    }
+}
+
+/// `0 failed` is no failure: a flood of them once took the room of the one
+/// suite that has some.
+#[test]
+fn a_count_of_no_failure_never_hides_one() {
+    let dir = tempfile::tempdir().unwrap();
+    type Line = fn(usize, usize) -> String;
+    let cases: [(&str, Line); 5] = [
+        (": 9 passed, 3 failed", |i, failed| {
+            let passed = if failed > 0 { 9 } else { 11 + i % 40 };
+            format!("suite_{i:03}: {passed} passed, {failed} failed")
+        }),
+        ("Failed: 3,", |i, failed| {
+            format!("Passed: {}, Failed: {failed}, Skipped: 1", i + 7)
+        }),
+        ("errors=3 ", |i, failed| {
+            format!("shard={i} errors={failed} rows={}", i * 13)
+        }),
+        ("\"failed\": 3}", |i, failed| {
+            format!("shard {i} {{\"rows\": {}, \"failed\": {failed}}}", i * 13)
+        }),
+        ("3 errors", |i, failed| {
+            format!("module {i} compiled with {failed} errors in {i}ms")
+        }),
+    ];
+    for (evidence, line) in cases {
+        for at in [1, 250, 598] {
+            let raw: String = (0..600)
+                .map(|i| line(i, if i == at { 3 } else { 0 }) + "\n")
+                .collect();
+            for profile in [None, Some(Profile::Tests), Some(Profile::Logs)] {
+                let output = anchored(dir.path(), &raw, profile, &[]);
+                assert!(output.contains(evidence), "{evidence:?}:\n{output}");
+                assert!(output.len() < 1024, "{output}");
+            }
+        }
+    }
+}
+
+/// A number that names something is not a count: these lines report a failure.
+#[test]
+fn a_zero_that_counts_nothing_leaves_a_failure_its_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    for failure in [
+        "job 0 failed",
+        "shard-0 failed",
+        "  12:0  error  Parsing stopped here",
+        "KeyError: 0",
+        "Error: 0",
+        "error: 0 is not a valid index",
+        "3 passed, 10 failed",
+        "failed: 0x1f",
+        "errors: 0.5% of requests",
+        "0 passed, 2 failed, 0 errors",
+        "worker 0 error rate above threshold",
+    ] {
+        let raw = format!(
+            "{}{failure}\n{}",
+            distinct_lines(400),
+            distinct_lines(800)
+                .lines()
+                .skip(400)
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        );
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        assert!(output.contains(failure), "{failure:?}:\n{output}");
+    }
+}
+
 /// A `#` of the text is not a number: a line holding one was read as the
 /// template of the numbered lines, whose rare number it does not have.
 #[test]

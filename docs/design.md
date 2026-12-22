@@ -463,8 +463,11 @@ apart are often the evidence, and showing them costs no more than the budget
 already allows. In a text that does not fit, a number that takes at most eight
 values over ten or more lines of one template is a state, not a counter (a
 status, an exit code, a ready flag): lines where it has a value that at most a
-tenth of them have leave the group, one group per value and at most eight per
-template, and rank right after a failure's detail, the rarest first and a
+tenth of them have leave the group, and so do all those without the usual value
+when at least half of the lines have that one or the number takes three values
+at most (eighty-six `status 1` among six hundred lines are not what `status 0`
+speaks for): one group per value and at most eight per
+template, which rank right after a failure's detail, the rarest first and a
 quarter of the budget at most, so nine hundred `200` never stand for the one
 `500` and no number of them hides why a test failed. Times, measurements and counters inside a name do not
 count, and a file read or an install keeps its own ranking. When at least 90% of a record's lines (20 or more) sit in
@@ -509,7 +512,13 @@ nothing, with the same quarter of the budget and the same rule for many of one
 kind; then ordinary lines. A vocabulary word inside a name does not count:
 a match within a whitespace-delimited token that contains `/` or `::`, or
 ends with a file extension, is a path or an identifier (`src/error.rs`,
-`Error::new`, `failure.py`), not an outcome. Each tier is filled alternately
+`Error::new`, `failure.py`), not an outcome. Nor does a count of none (`0
+failed`, `0 errors`, `errors: 0`, `failed=0`): a line with no other word of the
+vocabulary folds by template, where its numbers speak, and the first of its
+template ranks with the weak ones, so six hundred suites with `0 failed` never
+hide the one with `3 failed`. A number that names something (`job 0 failed`,
+`12:0 error`, `KeyError: 0`) counts nothing and leaves the word its meaning.
+Each tier is filled alternately
 from the head and the tail so the final summary survives a flood of early
 diagnostics. When the view carries evidence ranked above context (the second
 and third tiers: diagnostics, their located frames, and the rare lines of a

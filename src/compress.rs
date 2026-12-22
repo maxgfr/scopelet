@@ -41,6 +41,9 @@ const ODD_SHARE: u32 = 10;
 /// Values a number may take and still be a state (a status, an exit code)
 /// rather than a counter; also the rare values one template shows apart.
 const ODD_VALUES: usize = 8;
+/// Values so few that a number taking them is a state however its lines are
+/// shared out: a flag, or an exit code that is 0, 1 or 2.
+const STATE_VALUES: usize = 3;
 /// Smallest record in which "almost everything repeats" is a meaningful claim.
 const FOLD_MAJORITY_MIN_LINES: usize = 20;
 /// Share of a record that must be folded before its singletons are promoted,
@@ -137,8 +140,62 @@ fn diagnostic(pattern: &regex::Regex, line: &str) -> bool {
     outcome(pattern, line).is_some()
 }
 
+/// What precedes the number of a count: nothing, punctuation, or a word that
+/// ends another count (`9 passed 0 failed`) or announces one. After any other
+/// word the number is a name (`job 0 failed`), and so is one inside a token
+/// (`12:0  error`).
+static BEFORE_COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i-u:(?:^|[,;|(\[{=]|\b(?:and|with|found|were|had|total|passed|skipped|ignored|ok|succeeded|successful|warnings?|errors?|failures?|failed)[:,]?)\s*)$",
+    )
+    .unwrap()
+});
+/// What follows the number of a count: the end, punctuation, or the label of
+/// the next one.
+static AFTER_COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"^(?-u:0(?:\s*(?:$|[,;|)\]}])|\.(?:\s|$)|\s+[A-Za-z]+(?:\([a-z]\))?["']?\s*[:=]))"#,
+    )
+    .unwrap()
+});
+
+/// Whether the vocabulary word at `at` counts nothing: `0 failed`, `0 errors`,
+/// `errors: 0`, `failed=0`, `0 Error(s)`. What a run that went well prints on
+/// every line is no diagnostic; as one it hid the line that counts three.
+/// `KeyError: 0` and `error: 0` are messages.
+fn counts_nothing(line: &str, at: std::ops::Range<usize>) -> bool {
+    let word = line[at.clone()].trim_start();
+    let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let plural = is(&["errors", "failed", "tests failed", "test failed"]);
+    if !plural && !is(&["error", "failure", "fatal", "panic", "exception"]) {
+        return false;
+    }
+    let before = line[..at.end - word.len()].trim_end();
+    if let Some(head) = before.strip_suffix('0')
+        && !head.ends_with(|c: char| c.is_alphanumeric() || "._-/:".contains(c))
+        && (is(&["errors", "tests failed"]) || BEFORE_COUNT.is_match(head))
+    {
+        return true;
+    }
+    let after = &line[at.end..];
+    let after = after.strip_prefix("(s)").unwrap_or(after);
+    let quoted = after.strip_prefix(['"', '\'']);
+    let after = quoted.unwrap_or(after).trim_start();
+    let count = after.strip_prefix('=').or_else(|| {
+        let labels = plural || quoted.is_some();
+        after.strip_prefix(':').filter(|_| labels)
+    });
+    count.is_some_and(|count| AFTER_COUNT.is_match(count.trim_start()))
+}
+
 /// The first words of the line for which `diagnostic` holds.
 fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
+    reported(pattern, line).ok()
+}
+
+/// The same; without any, whether the line holds a count of none.
+fn reported<'t>(pattern: &regex::Regex, line: &'t str) -> Result<&'t str, bool> {
+    let mut none = false;
     // The end of the last name found: what else matches inside it is as much
     // a part of it, and one long name is read once.
     let mut named = 0;
@@ -157,9 +214,11 @@ fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
         let name = token.trim_end_matches(|c: char| c.is_ascii_digit() || ":,;)]}'\"`".contains(c));
         let reports = !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name));
         named = if reports { named } else { end };
-        reports
+        let nothing = reports && counts_nothing(line, m.range());
+        none |= nothing;
+        reports && !nothing
     });
-    found.map(|m| m.as_str())
+    found.map(|m| m.as_str()).ok_or(none)
 }
 
 /// A line as a view shows it, and whether overwritten text was left out.
@@ -1093,7 +1152,10 @@ impl Bits {
 /// for each group that has some, their places among the template's masked parts
 /// and their values. A place that takes few values holds a state, and a value
 /// few lines have there is what tells them from the rest: the one `500` among
-/// nine hundred `200`. One that takes many holds a counter, a size or an id.
+/// nine hundred `200`. Where most lines have one value, or it takes three at
+/// most, any other is as telling however many lines have it: eighty-six
+/// `status 1` among six hundred lines are not what `status 0` speaks for.
+/// One that takes many holds a counter, a size or an id.
 /// Times are neither: the hour turning over is not news. The rarest come
 /// first, and their lines take at most `room` bytes over all groups: past that
 /// a value stays folded with the others.
@@ -1187,9 +1249,15 @@ fn odd_numbers(
             .into_iter()
             .enumerate()
             .filter_map(|(place, values)| {
-                let values: Vec<_> = values?
+                let values = values?;
+                // The usual value, the first of them on a tie.
+                let usual = (0..values.len()).rev().max_by_key(|&v| values[v].2)?;
+                let state = values.len() <= STATE_VALUES || values[usual].2 * 2 >= places.lines;
+                let values: Vec<_> = values
                     .into_iter()
-                    .filter(|v| v.2 * ODD_SHARE <= places.lines)
+                    .enumerate()
+                    .filter(|&(at, v)| at != usual && (state || v.2 * ODD_SHARE <= places.lines))
+                    .map(|(_, v)| v)
                     .collect();
                 let lines = values.iter().map(|v| v.2).sum();
                 let texts = values
@@ -1325,6 +1393,8 @@ fn text_units<'a>(
     let roles = diff_roles(&views);
     let role = |i: usize| roles.as_ref().map_or(Diff::None, |r| r[i]);
     let (mut strong, mut weak) = (Bits::new(n), Bits::new(n));
+    // Lines that only count no failure: a summary, or one line per suite.
+    let mut zeros = Bits::new(n);
     // The strong lines that a phrase alone makes so.
     let mut phrases = Bits::new(n);
     // Trivial lines (`}`, a blank line, a `|` gutter) carry no evidence of
@@ -1334,7 +1404,12 @@ fn text_units<'a>(
         let (mut at, mut lines) = (Vec::new(), Vec::new());
         for i in (0..n).filter(|&i| first[i] as usize == i) {
             let view = views[i].as_ref();
-            if !reading && diagnostic(&STRONG, view) {
+            let words = if reading {
+                Err(false)
+            } else {
+                reported(&STRONG, view)
+            };
+            if words.is_ok() {
                 match phrase(view) {
                     Some(words) if role(i) == Diff::None => {
                         at.push(i);
@@ -1344,6 +1419,8 @@ fn text_units<'a>(
                 }
             } else if !reading && diagnostic(&WEAK, view) {
                 weak.set(i);
+            } else if words == Err(true) {
+                zeros.set(i);
             } else if is_trivial(view) {
                 trivial.set(i);
             }
@@ -1359,7 +1436,13 @@ fn text_units<'a>(
         }
     }
     for (i, &origin) in first.iter().enumerate() {
-        for flags in [&mut strong, &mut weak, &mut trivial, &mut phrases] {
+        for flags in [
+            &mut strong,
+            &mut weak,
+            &mut zeros,
+            &mut trivial,
+            &mut phrases,
+        ] {
             if flags.get(origin as usize) {
                 flags.set(i);
             }
@@ -1374,6 +1457,7 @@ fn text_units<'a>(
             if role != Diff::None {
                 strong.clear(i);
                 weak.clear(i);
+                zeros.clear(i);
                 trivial.clear(i);
                 if matches!(role, Diff::Context | Diff::Hunk) {
                     trivial.set(i);
@@ -1753,6 +1837,12 @@ fn text_units<'a>(
             } else {
                 1
             }
+        } else if zeros.get(i)
+            && (folds[slot] || first_of_template(&mut seen.weak, &views[i], &mut key))
+            && !(odd_slots.contains(&(slot as u32)) && !context.get(first_line))
+        {
+            // The summary of a run that went well, behind what went wrong.
+            2
         } else if !folds[slot]
             && FRAME.is_match(&views[i])
             && (i.saturating_sub(GLUE_REACH)..i)
