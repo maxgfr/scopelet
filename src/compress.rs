@@ -91,6 +91,14 @@ const NAMES: &str = "CRITICAL|ERR_[A-Z0-9_]+|ENOENT|EACCES|EPERM|EADDRINUSE|ECON
 static WEAK: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i-u:\b(warning|warn|deprecated|deprecation)\b)").unwrap()
 });
+/// Words of a line that something went wrong on, said in too many ways to
+/// list: `Connection reset by peer`, `Bad credentials`, `Module not found`.
+/// They are found in ordinary prose too, so such a line only goes before the
+/// ordinary ones: after every diagnostic and its context, and without the
+/// limit a diagnostic puts on the rest of the view.
+static HINT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i-u:\b(cannot|can't|could not|couldn't|unable|not (found|allowed|permitted|authorized|recognized|installed|supported|implemented|responding|connected|empty)|no (space|such|route|module|match|child|buffer)|refused|rejected|denied|unauthorized|forbidden|expired|killed|terminated|aborted|cancell?ed|crash(es|ed)?|broken|corrupt(ed)?|reset by peer|missing|invalid|illegal|bad|wrong|incorrect|unexpected|unknown|unmet|unreachable|unhealthy|unavailable|mismatch|diverged|conflict|exceeded|too (many|long|large|small)|timed? ?out|already (in use|exists)|is required|stale|overflow|deadlock|race|failing|fail|loss|lost|down)\b)").unwrap()
+});
 /// Stack frames: context for a diagnostic, wherever they are. JavaScript and
 /// Python frames, Java's `at pkg.Class.method(File.java:N)`, Go's
 /// `file.go:N +0x1d` and rustc's `--> file:line:col` locations. Indentation
@@ -1529,7 +1537,7 @@ fn text_units<'a>(
             // A failure's own detail outranks the head and tail padding, which
             // would otherwise fill the budget and leave only its first line.
             2
-        } else if near {
+        } else if near || (!reading && !kind.search && !kind.install && HINT.is_match(&views[i])) {
             1
         } else {
             0
