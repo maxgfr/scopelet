@@ -447,3 +447,49 @@ fn last_belongs_to_the_session_that_asks() {
     assert_eq!(find(codex, &["--find", "gamma marker"])["total_records"], 1);
     assert_eq!(find(one, &["--find", "alpha marker"])["total_records"], 1);
 }
+
+/// A view prints JSON compact, with sorted keys and its own spelling of
+/// numbers: text copied from it is found in the original all the same.
+#[test]
+fn expand_finds_json_text_as_the_view_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let find = |raw: &str, text: &[&str]| {
+        let store = Store::open(Some(dir.path().into())).unwrap();
+        let blob = store.put("blob", raw.as_bytes()).unwrap();
+        let args = [&["expand", &blob, "--context", "0", "--find"][..], text].concat();
+        json(&cli(dir.path(), &args))
+    };
+    let row = |i: usize| format!("{{\"name\": \"svc-{i}\", \"id\": {i}, \"load\": 1e400}}");
+    let lines: String = (0..200).map(|i| row(i) + "\n").collect();
+    let pretty = format!(
+        "[\n{}\n]\n",
+        (0..200)
+            .map(|i| format!("  {{\n    \"name\": \"svc-{i}\",\n    \"id\": {i}\n  }}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    // The text comes from a real view.
+    let shown = view(dir.path(), &lines).0;
+    assert!(shown.contains("\"id\"") || shown.contains("id"), "{shown}");
+
+    let found = find(&lines, &["\"id\":70,\"load\":1e+400,\"name\":\"svc-70\""]);
+    assert_eq!(found["total_records"], 1, "{found}");
+    assert_eq!(found["records"][0]["start_line"], 71, "{found}");
+    assert_eq!(found["records"][0]["text"], row(70) + "\n");
+    let found = find(&lines, &["1e+400"]);
+    assert_eq!(found["records"][0]["end_line"], 200, "{found}");
+    let found = find(&lines, &["\"ID\":7[01],", "--regex", "--ignore-case"]);
+    assert_eq!(found["records"][0]["start_line"], 71, "{found}");
+    assert_eq!(found["records"][0]["end_line"], 72, "{found}");
+
+    let found = find(&pretty, &["\"id\":70,\"name\":\"svc-70\""]);
+    assert_eq!(found["total_records"], 1, "{found}");
+    assert_eq!(
+        found["records"][0]["text"],
+        "    \"name\": \"svc-70\",\n    \"id\": 70\n"
+    );
+    // The source's own bytes come first, and nothing is found where nothing is.
+    assert_eq!(find(&lines, &["\"id\": 70,"])["total_records"], 1);
+    assert_eq!(find(&lines, &["\"id\":700,"])["total_records"], 0);
+    assert_eq!(find("plain {\"a\": 1}\n", &["\"a\":1"])["total_records"], 0);
+}

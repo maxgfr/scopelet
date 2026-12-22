@@ -106,6 +106,9 @@ impl Search {
             let rewritten =
                 self.shown && self.rewritten && memchr::memchr(b'\r', content.as_bytes()).is_some();
             if !shown && !rewritten && !self.matches(&content) {
+                if self.shown && r.value.is_none() {
+                    out.extend(self.shown_json(&r));
+                }
                 continue;
             }
             if r.value.is_some()
@@ -144,18 +147,75 @@ impl Search {
                 }
                 continue;
             }
-            for (start, end) in spans {
-                let base = r.start_line.unwrap_or(1);
-                out.push(Record {
-                    text: lines[start..end].concat(),
-                    start_line: Some(base + start),
-                    end_line: Some(base + end - 1),
-                    ..r.clone()
-                });
-            }
+            out.extend(windows(&r, &lines, spans));
         }
         out
     }
+    /// The lines of a JSON original that hold a match in what a view shows of
+    /// it. Only for a text without any match of its own: what a pattern finds
+    /// in the source's bytes never depends on how the source is shown.
+    fn shown_json(&self, record: &Record) -> Vec<Record> {
+        let Some(json) = crate::shown_json::Shown::of(&record.text) else {
+            return Vec::new();
+        };
+        let lines: Vec<_> = record.text.split_inclusive('\n').collect();
+        let starts: Vec<usize> = lines
+            .iter()
+            .scan(0, |end, line| {
+                let start = *end;
+                *end += line.len();
+                Some(start)
+            })
+            .collect();
+        let line = |offset: usize| starts.partition_point(|&s| s <= offset).saturating_sub(1);
+        let mut found: Vec<(usize, usize)> = self
+            .patterns
+            .iter()
+            .flat_map(|p| p.find_iter(&json.text))
+            .filter(|m| !m.is_empty())
+            .map(|m| {
+                let (first, last) = json.source(m.range());
+                let end = line(last) + self.context + 1;
+                (
+                    line(first).saturating_sub(self.context),
+                    end.min(lines.len()),
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in found {
+            match spans.last_mut().filter(|last| start <= last.1) {
+                Some(last) => last.1 = last.1.max(end),
+                None => spans.push((start, end)),
+            }
+        }
+        windows(record, &lines, spans)
+    }
+}
+
+/// `record` cut to each span of its lines.
+fn windows(record: &Record, lines: &[&str], spans: Vec<(usize, usize)>) -> Vec<Record> {
+    let base = record.start_line.unwrap_or(1);
+    let head = Record {
+        source: record.source.clone(),
+        blob: record.blob.clone(),
+        start_line: None,
+        end_line: None,
+        text: String::new(),
+        value: record.value.clone(),
+        omitted_lines: record.omitted_lines,
+        text_truncated: record.text_truncated,
+    };
+    spans
+        .into_iter()
+        .map(|(start, end)| Record {
+            text: lines[start..end].concat(),
+            start_line: Some(base + start),
+            end_line: Some(base + end - 1),
+            ..head.clone()
+        })
+        .collect()
 }
 
 /// Whether a match needs more than one line. Blank lines are matched one by

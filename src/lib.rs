@@ -18,5 +18,6 @@ pub mod render;
 mod search;
 pub mod session;
 pub mod shell;
+mod shown_json;
 pub mod sources;
 pub mod store;
