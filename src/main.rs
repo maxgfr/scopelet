@@ -10,7 +10,10 @@ use serde_json::json;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -216,6 +219,41 @@ fn main() {
     }
 }
 
+/// Write one of a command's streams where the command wrote it.
+fn emit(bytes: &[u8], stderr: bool) -> std::io::Result<()> {
+    if stderr {
+        std::io::stderr().write_all(bytes)
+    } else {
+        let mut stdout = std::io::stdout();
+        stdout.write_all(bytes)?;
+        stdout.flush()
+    }
+}
+
+/// From here on, a panic writes the streams (their bytes, whether each is
+/// stderr) not counted in the returned number yet, as they were captured, then
+/// `note`, and exits with `code`: a defect of Scopelet costs its reader the
+/// saving, never the output. A hook and not a `catch_unwind`, since a release
+/// build aborts on a panic.
+fn pass_through_on_panic(
+    streams: Vec<(&'static [u8], bool)>,
+    note: Option<String>,
+    code: i32,
+) -> Arc<AtomicUsize> {
+    let written = Arc::new(AtomicUsize::new(0));
+    let done = written.clone();
+    std::panic::set_hook(Box::new(move |_| {
+        for (bytes, stderr) in streams.iter().skip(done.load(Ordering::SeqCst)) {
+            let _ = emit(bytes, *stderr);
+        }
+        if let Some(note) = &note {
+            let _ = writeln!(std::io::stderr(), "{note}");
+        }
+        std::process::exit(code);
+    }));
+    written
+}
+
 /// A byte size: digits with an optional K, M or G suffix (binary multiples).
 fn parse_size(text: &str) -> Result<u64, String> {
     let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
@@ -415,6 +453,17 @@ fn execute(cli: Cli) -> Result<i32> {
             }
         };
         let code = process::exit_code(&result);
+        let incomplete =
+            result.capped || result.drain_incomplete || result.timed_out || result.interrupted;
+        let note = incomplete.then(|| {
+            format!(
+                "[scopelet capture_complete=false exit_code={code}; saved output may be partial]"
+            )
+        });
+        let stdout: &'static [u8] = result.stdout.leak();
+        let stderr: &'static [u8] = result.stderr.leak();
+        let streams = [(stdout, false), (stderr, true)];
+        let written = pass_through_on_panic(streams.to_vec(), note.clone(), code);
         // The hook context's prompt anchors, then the terms the command names.
         let mut anchors: Vec<String> = session
             .as_deref()
@@ -424,7 +473,7 @@ fn execute(cli: Cli) -> Result<i32> {
         anchors.retain(|t| !scopelet::session::incidental(t));
         anchors.extend(scopelet::commands::argv_anchors(command));
         let program = scopelet::commands::argv_program(command);
-        for (bytes, stderr) in [(&result.stdout, false), (&result.stderr, true)] {
+        for (bytes, stderr) in streams {
             let output = compress::automatic_journaled(
                 "run",
                 program.as_deref(),
@@ -434,16 +483,11 @@ fn execute(cli: Cli) -> Result<i32> {
                 *max_bytes,
                 &anchors,
             );
-            if stderr {
-                std::io::stderr().write_all(&output)?;
-            } else {
-                std::io::stdout().write_all(&output)?;
-            }
+            written.fetch_add(1, Ordering::SeqCst);
+            emit(&output, stderr)?;
         }
-        if result.capped || result.drain_incomplete || result.timed_out || result.interrupted {
-            eprintln!(
-                "[scopelet capture_complete=false exit_code={code}; saved output may be partial]"
-            );
+        if let Some(note) = note {
+            eprintln!("{note}");
         }
         return Ok(code);
     }
@@ -461,7 +505,9 @@ fn execute(cli: Cli) -> Result<i32> {
             .take(MAX_INPUT as u64 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_INPUT, "input exceeds 32 MiB");
-        let output = compress::automatic_recorded("cli", &bytes, cli.cache_dir, profile, max_bytes);
+        let bytes: &'static [u8] = bytes.leak();
+        pass_through_on_panic(vec![(bytes, false)], None, 0);
+        let output = compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
         std::io::stdout().write_all(&output)?;
         return Ok(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             130

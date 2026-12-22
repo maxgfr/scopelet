@@ -134,7 +134,8 @@ are preferences, never forced truncation or a reason to omit verification.
 A hook never blocks or breaks its host: a malformed or oversized event, an
 unwritable store or state, a panic (release builds abort on one) or an
 unwritable stdout all answer `{}` with status 0, so the host keeps its native
-output; each Claude Code hook also carries a 5-second timeout, about thirty
+output. On a panic, `run --auto` and `compress` write the captured bytes as
+they were, and `run --auto` exits with the command's own code; each Claude Code hook also carries a 5-second timeout, about thirty
 times the slowest measured call (a 30 MB output). Host settings are merged, original bytes backed up, and only Scopelet hook
 entries are removed: a group whose single command is
 `SCOPELET_CONFIG_DIR=... .../scopelet hook HOST` for that host, whatever

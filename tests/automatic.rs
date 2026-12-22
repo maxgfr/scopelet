@@ -3101,3 +3101,60 @@ fn a_hook_keeps_its_originals_in_the_cache_directory_it_is_given() {
     assert_eq!(stats["loop_notes"], 1, "{stats}");
     assert!(!dir.path().join("cache").exists());
 }
+
+/// Whatever fails inside Scopelet, the reader gets what the command printed
+/// and the caller its exit code: a panic once left an empty output and status
+/// 134 (a release build aborts on one).
+#[test]
+fn a_panic_shows_the_original_output_and_the_exit_code_of_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let out: String = (0..400).map(|i| format!("out line {i}\n")).collect();
+    let err: String = (0..400).map(|i| format!("err line {i}\n")).collect();
+    fs::write(dir.path().join("out"), &out).unwrap();
+    fs::write(dir.path().join("err"), &err).unwrap();
+    let run = |panic: &str| {
+        cli(dir.path())
+            .current_dir(dir.path())
+            .env("SCOPELET_TEST_PANIC", panic)
+            .args([
+                "run",
+                "--auto",
+                "--",
+                "sh",
+                "-c",
+                "cat out; cat err >&2; exit 3",
+            ])
+            .output()
+            .unwrap()
+    };
+    let view = run("");
+    assert!(view.stdout.starts_with(b"[scopelet v5 "), "{view:?}");
+    // In the first stream: both are passed through. In the second: the view
+    // of the first stands, written once.
+    for (panic, stdout) in [("out line", out.as_bytes()), ("err line", &view.stdout)] {
+        let output = run(panic);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout == stdout, "{panic}: {output:?}");
+        assert!(output.stderr == err.as_bytes(), "{panic}: {output:?}");
+    }
+    let output = cli(dir.path())
+        .env("SCOPELET_TEST_PANIC", "out line")
+        .arg("compress")
+        .write_stdin(out.clone())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout == out.as_bytes() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    // A hook answers that it has nothing to change.
+    let output = cli(dir.path())
+        .env("SCOPELET_TEST_PANIC", "out line")
+        .args(["hook", "claude"])
+        .write_stdin(bash_result("p", "make", &out).to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{}\n", "{output:?}");
+}

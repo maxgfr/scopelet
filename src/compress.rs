@@ -404,6 +404,12 @@ fn automatic_with<'a>(
     if bytes.len() <= shape.small {
         return unchanged(Reason::Small);
     }
+    // Lets the tests check that a panic still leaves the output as it was.
+    #[cfg(debug_assertions)]
+    if let Some(text) = std::env::var_os("SCOPELET_TEST_PANIC").filter(|text| !text.is_empty()) {
+        let found = memchr::memmem::find(bytes, text.as_encoded_bytes());
+        assert!(found.is_none(), "test panic");
+    }
     if memchr::memchr_iter(b'\n', bytes).count() > AUTO_MAX_LINES {
         return unchanged(Reason::TooManyLines);
     }
