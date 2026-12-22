@@ -54,6 +54,17 @@ const ORDINARY_SHARE: usize = 4;
 const GLUE_REACH: usize = 3;
 /// Consecutive plain lines needed before a range block pays for its header.
 const BLOCK_MIN_LINES: usize = 3;
+/// Lines of one kind (one phrase, one hint) that rank up together. Beyond
+/// that many they are a flood, which its first and last line stand for.
+const FLOOD: usize = 8;
+/// Programs a flood may come from and still be told apart, each by its first
+/// and last line.
+const FLOOD_PROGRAMS: usize = 4;
+/// Share of the budget lines may take because of a phrase or a hint, as a
+/// divisor: each says less than an explicit error and its context.
+const LEAD_SHARE: usize = 4;
+/// Bytes a line's label takes, roughly, to weigh a line before it has one.
+const LABEL_ROOM: usize = 24;
 /// Passes that re-spend the bytes range blocks saved. Each pass can only add
 /// units, and rendering is measured after each, so this bounds work rather
 /// than correctness.
@@ -74,6 +85,15 @@ static PERSISTED_MARKER: LazyLock<memchr::memmem::Finder<'static>> =
 static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(&format!(
         r"(?i-u:\b({WORDS}|{PHRASES})\b)|(?-u:\b[A-Z][A-Za-z]*(Error|Exception)\b)|(?-u:\b({NAMES})\b)|(?i-u:\b[1-9][0-9]* failures(\s*$|[,.;)]))|npm ERR!|^(?-u:\s*)(FAIL|FAILED|--- FAIL|E {{2,}}|E: |FATAL|CONFLICT \(|not ok |! \[rejected\]|×|✕|✗|✖)"
+    ))
+    .unwrap()
+});
+/// The part of `STRONG` that says by itself that something failed. The rest
+/// are phrases: evidence as well, but each may come once per file, so they
+/// rank behind these and many of one kind count as one (`leads`).
+static EXPLICIT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(&format!(
+        r"(?i-u:\b({WORDS})\b)|(?-u:\b[A-Z][A-Za-z]*(Error|Exception)\b)|npm ERR!|^(?-u:\s*)(FAIL|FAILED|--- FAIL|E {{2,}}|FATAL|×|✕|✗|✖)"
     ))
     .unwrap()
 });
@@ -114,7 +134,12 @@ static EXTENSION: LazyLock<regex::Regex> =
 /// inside a path (`src/errors/e1.rs`), a module path (`Error::new`) or a file
 /// name (`failure.py`) names something; it does not report an outcome.
 fn diagnostic(pattern: &regex::Regex, line: &str) -> bool {
-    pattern.find_iter(line).any(|m| {
+    outcome(pattern, line).is_some()
+}
+
+/// The first words of the line for which `diagnostic` holds.
+fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
+    let found = pattern.find_iter(line).find(|m| {
         let start = m.start() + (m.as_str().len() - m.as_str().trim_start().len());
         let begin = line[..start]
             .rfind(char::is_whitespace)
@@ -125,7 +150,89 @@ fn diagnostic(pattern: &regex::Regex, line: &str) -> bool {
         let token = &line[begin..end];
         let name = token.trim_end_matches(|c: char| c.is_ascii_digit() || ":,;)]}'\"`".contains(c));
         !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name))
-    })
+    });
+    found.map(|m| m.as_str())
+}
+
+/// A phrase of `STRONG` alone, which `EXPLICIT` does not confirm: the words
+/// that make its kind. A marker written once per result (`not ok`, a level, a
+/// conflict) has no kind: each such line is a failure of its own.
+fn phrase(line: &str) -> Option<&str> {
+    let words = outcome(&STRONG, line).filter(|_| !diagnostic(&EXPLICIT, line))?;
+    const OWN: [&str; 5] = ["not ok", "E:", "CONFLICT", "!", "CRITICAL"];
+    let own = OWN.iter().any(|m| words.trim_start().starts_with(m));
+    Some(if own { line } else { words })
+}
+
+/// A line that ranks up for the words it holds, and the bytes it costs.
+struct Lead<'t> {
+    line: &'t str,
+    words: &'t str,
+    size: usize,
+}
+
+impl<'t> Lead<'t> {
+    fn of(line: &'t str, words: &'t str) -> Self {
+        let size = line.len().min(TRUNCATED_PREFIX) + LABEL_ROOM;
+        Self { line, words, size }
+    }
+}
+
+/// Which of `lines` do rank up. Lines with the same words say one thing many
+/// times: of more than `FLOOD` of them only the first and the last do, or
+/// those of each program (a line's first word) when a few printed them all.
+/// Together they take at most `room` bytes, from the head and the tail in
+/// turn.
+fn leads(lines: &[Lead<'_>], mut room: usize) -> Vec<bool> {
+    let mut kinds: Vec<Vec<usize>> = Vec::new();
+    let mut by_words: HashMap<String, usize> = HashMap::default();
+    for (i, line) in lines.iter().enumerate() {
+        let next = kinds.len();
+        let words = line.words.trim().to_ascii_lowercase();
+        let kind = *by_words.entry(words).or_insert(next);
+        if kind == next {
+            kinds.push(Vec::new());
+        }
+        kinds[kind].push(i);
+    }
+    let mut led = vec![false; lines.len()];
+    let mut key = String::new();
+    for kind in kinds {
+        if kind.len() <= FLOOD {
+            kind.into_iter().for_each(|i| led[i] = true);
+            continue;
+        }
+        let mut programs: Vec<(String, usize, usize)> = Vec::new();
+        for &i in &kind {
+            let program = lines[i].line.split_whitespace().next().unwrap_or("");
+            clean::template_into(program, &mut key);
+            match programs.iter_mut().find(|p| p.0 == key) {
+                Some(program) => program.2 = i,
+                None => programs.push((key.clone(), i, i)),
+            }
+            if programs.len() > FLOOD_PROGRAMS {
+                programs = vec![(String::new(), kind[0], kind[kind.len() - 1])];
+                break;
+            }
+        }
+        for (_, first, last) in programs {
+            led[first] = true;
+            led[last] = true;
+        }
+    }
+    let leading: Vec<usize> = (0..lines.len()).filter(|&i| led[i]).collect();
+    for i in inward(leading.len()).map(|k| leading[k]) {
+        match room.checked_sub(lines[i].size) {
+            Some(rest) => room = rest,
+            None => led[i] = false,
+        }
+    }
+    led
+}
+
+/// `0..n` from both ends in turn: 0, n - 1, 1, n - 2...
+fn inward(n: usize) -> impl Iterator<Item = usize> {
+    (0..n).map(move |k| if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 })
 }
 
 /// Conservative detection retained for callers; automatic ingestion reuses parsed values.
@@ -664,6 +771,9 @@ struct Unit<'a> {
     /// Bytes the unit takes as written, label included.
     size: usize,
     priority: u8,
+    /// Ranked up by a phrase, not by an explicit error: it goes after the
+    /// rest of its tier.
+    phrase: bool,
     /// Order inside its tier when nonzero: higher first (a diff's files by
     /// change density). Zero keeps head and tail alternation.
     weight: u16,
@@ -697,6 +807,10 @@ fn digits(n: usize) -> usize {
 const TRUNCATED_MARK: &str = " text_truncated bytes=";
 
 impl<'a> Unit<'a> {
+    /// Whether the rest of the unit's tier is filled before it.
+    fn late(&self) -> bool {
+        matches!(self.priority, 2 | 3) && self.phrase
+    }
     /// A unit shown as its label alone (a generated file's summary).
     fn summary(record: &'a Record, label: String, priority: u8) -> Self {
         Self {
@@ -707,6 +821,7 @@ impl<'a> Unit<'a> {
             truncated: 0,
             rewritten: false,
             priority,
+            phrase: false,
             weight: 0,
             anchored: false,
         }
@@ -732,6 +847,7 @@ impl<'a> Unit<'a> {
             truncated: 0,
             rewritten: false,
             priority,
+            phrase: false,
             weight: 0,
             anchored: false,
         };
@@ -871,7 +987,8 @@ fn units<'a>(
     let mut units = Vec::new();
     let mut distinct = BTreeSet::new();
     let mut seen = Seen::default();
-    let signal = |s: &str| diagnostic(&STRONG, s);
+    // JSON records that rank up by a phrase only, by unit.
+    let mut phrases: Vec<(usize, Lead<'_>)> = Vec::new();
     for (ordinal, record) in data.records.iter().enumerate() {
         let Some(value) = &record.value else {
             text_units(record, limit, kind, &mut seen, anchoring, &mut units);
@@ -879,9 +996,12 @@ fn units<'a>(
         };
         let priority = if ordinal == 0 || ordinal + 1 == data.records.len() {
             4
-        } else if let Some(signal) = signal_value(value, &signal) {
+        } else if let Some(signal) = signal_value(value, &|s| diagnostic(&EXPLICIT, s)) {
             if distinct.insert(signal) { 3 } else { 2 }
         } else {
+            if let Some(line) = signal_value(value, &|s| diagnostic(&STRONG, s)) {
+                phrases.push((units.len(), Lead::of(line, phrase(line).unwrap_or(line))));
+            }
             0
         };
         let mut unit = Unit {
@@ -892,11 +1012,22 @@ fn units<'a>(
             rewritten: false,
             size: encoding::size(value, limit).unwrap_or(limit + 1) + record.source.len() + 3,
             priority,
+            phrase: false,
             weight: 0,
             anchored: false,
         };
         anchoring.promote(&mut unit);
         units.push(unit);
+    }
+    let (at, mut lines): (Vec<usize>, Vec<Lead<'_>>) = phrases.into_iter().unzip();
+    for (&i, line) in at.iter().zip(&mut lines) {
+        line.size = units[i].size;
+    }
+    for (i, led) in at.into_iter().zip(leads(&lines, limit / LEAD_SHARE)) {
+        if led && units[i].priority < 3 {
+            units[i].priority = if distinct.is_empty() { 3 } else { 2 };
+            units[i].phrase = true;
+        }
     }
     units
 }
@@ -1135,38 +1266,53 @@ fn text_units<'a>(
             .map(|(i, view)| *by_text.entry(view.as_ref()).or_insert(i as u32))
             .collect()
     };
-    let (mut strong, mut weak) = (Bits::new(n), Bits::new(n));
-    // Trivial lines (`}`, a blank line, a `|` gutter) carry no evidence of
-    // their own: they stay where they are, between the lines they separate.
-    let mut trivial = Bits::new(n);
-    for i in 0..n {
-        let origin = first[i] as usize;
-        if origin == i {
-            if !reading && diagnostic(&STRONG, &views[i]) {
-                strong.set(i);
-            } else if !reading && diagnostic(&WEAK, &views[i]) {
-                weak.set(i);
-            } else if is_trivial(&views[i]) {
-                trivial.set(i);
-            }
-        } else {
-            if strong.get(origin) {
-                strong.set(i);
-            }
-            if weak.get(origin) {
-                weak.set(i);
-            }
-            if trivial.get(origin) {
-                trivial.set(i);
-            }
-        }
-    }
     // In a unified diff, code that mentions `error` is a change, not a
     // diagnostic. Hunk headers and context lines are glued like trivial
     // lines: they stay beside their changes and only fold with contiguous
     // copies, so a hunk is shown with the change it locates.
     let roles = diff_roles(&views);
     let role = |i: usize| roles.as_ref().map_or(Diff::None, |r| r[i]);
+    let (mut strong, mut weak) = (Bits::new(n), Bits::new(n));
+    // The strong lines that a phrase alone makes so.
+    let mut phrases = Bits::new(n);
+    // Trivial lines (`}`, a blank line, a `|` gutter) carry no evidence of
+    // their own: they stay where they are, between the lines they separate.
+    let mut trivial = Bits::new(n);
+    {
+        let (mut at, mut lines) = (Vec::new(), Vec::new());
+        for i in (0..n).filter(|&i| first[i] as usize == i) {
+            let view = views[i].as_ref();
+            if !reading && diagnostic(&STRONG, view) {
+                match phrase(view) {
+                    Some(words) if role(i) == Diff::None => {
+                        at.push(i);
+                        lines.push(Lead::of(view, words));
+                    }
+                    _ => strong.set(i),
+                }
+            } else if !reading && diagnostic(&WEAK, view) {
+                weak.set(i);
+            } else if is_trivial(view) {
+                trivial.set(i);
+            }
+        }
+        let led = leads(&lines, limit / LEAD_SHARE);
+        for ((i, line), led) in at.into_iter().zip(&lines).zip(led) {
+            if led {
+                strong.set(i);
+                phrases.set(i);
+            } else if diagnostic(&WEAK, line.line) {
+                weak.set(i);
+            }
+        }
+    }
+    for (i, &origin) in first.iter().enumerate() {
+        for flags in [&mut strong, &mut weak, &mut trivial, &mut phrases] {
+            if flags.get(origin as usize) {
+                flags.set(i);
+            }
+        }
+    }
     if let Some(roles) = &roles {
         for (i, &role) in roles.iter().enumerate() {
             if role != Diff::None {
@@ -1213,12 +1359,18 @@ fn text_units<'a>(
     // Context is the window around a diagnostic; head and tail lines only
     // count for priority.
     let mut context = Bits::new(n);
-    for i in 0..n {
-        if strong.get(i) {
-            context.fill(i.saturating_sub(3)..(i + 9).min(n));
-        }
+    let around = |i: usize| i.saturating_sub(3)..(i + 9).min(n);
+    let explicit = (0..n).any(|i| strong.get(i) && !phrases.get(i));
+    for i in (0..n).filter(|&i| strong.get(i) && !phrases.get(i)) {
+        context.fill(around(i));
     }
     let mut nearby = Bits(context.0.clone());
+    // What surrounds a phrase goes before ordinary lines only, and only
+    // around a few of them.
+    let few = (0..n).filter(|&i| phrases.get(i) && first[i] as usize == i);
+    for i in few.take(FLOOD) {
+        nearby.fill(around(i));
+    }
     nearby.fill(0..n.min(3));
     nearby.fill(n.saturating_sub(5)..n);
 
@@ -1467,6 +1619,8 @@ fn text_units<'a>(
         .collect();
     // (unit index, first line, last line) of each glued unit.
     let mut trivial_units: Vec<(usize, usize, usize)> = Vec::new();
+    // (unit index, first line, last line) of each unit a hint ranks up.
+    let mut hinted: Vec<(usize, usize, usize)> = Vec::new();
     // Lines shown in place as the first diagnostic of their template: the
     // frame right below one ranks with it.
     let mut first_diagnostic = Bits::new(n);
@@ -1515,6 +1669,19 @@ fn text_units<'a>(
         } else if glued.get(i) {
             trivial_units.push((units.len(), first_line, last));
             TRIVIAL
+        } else if phrases.get(i) && strong.get(i) {
+            // The first of its template: after an explicit error and what
+            // surrounds it, first of all when there is none.
+            let new = first_of_template(&mut seen.strong, &views[i], &mut key);
+            if new {
+                first_diagnostic.set(i);
+            }
+            match (new, explicit) {
+                (_, true) if context.get(i) => 2,
+                (false, _) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            }
         } else if strong.get(i) {
             // The first diagnostic of each template, then its variants.
             if first_of_template(&mut seen.strong, &views[i], &mut key) {
@@ -1549,7 +1716,10 @@ fn text_units<'a>(
             // A failure's own detail outranks the head and tail padding, which
             // would otherwise fill the budget and leave only its first line.
             2
-        } else if near || (!reading && !kind.search && !kind.install && HINT.is_match(&views[i])) {
+        } else if near {
+            1
+        } else if !reading && !kind.search && !kind.install && HINT.is_match(&views[i]) {
+            hinted.push((units.len(), first_line, last));
             1
         } else {
             0
@@ -1574,6 +1744,7 @@ fn text_units<'a>(
         let mut unit = Unit::text(record, label, view, raw, priority, limit, bare);
         unit.rewritten = rewritten;
         unit.anchored = odd;
+        unit.phrase = strong.get(i) && phrases.get(i) && !context.get(i);
         if let Some(section) = generated.get(&i) {
             let source = if bare {
                 String::new()
@@ -1619,6 +1790,26 @@ fn text_units<'a>(
             line_priority[shown].fill(priority);
         }
         i = if folds[slot] { i + 1 } else { last + 1 };
+    }
+    // Many hints of one kind are a flood as well: the others are ordinary.
+    let lines: Vec<Lead<'_>> = hinted
+        .iter()
+        .map(|&(unit, ..)| {
+            let line = units[unit].line.as_deref().unwrap_or("");
+            Lead::of(line, HINT.find(line).map_or("", |m| m.as_str()))
+        })
+        .collect();
+    for ((unit, first_line, last), led) in hinted
+        .iter()
+        .copied()
+        .zip(leads(&lines, limit / LEAD_SHARE))
+    {
+        if !led && units[unit].priority == 1 {
+            units[unit].priority = 0;
+            for shown in &mut line_priority[first_line..=last] {
+                *shown = if *shown == 1 { 0 } else { *shown };
+            }
+        }
     }
     // A glued unit ranks with the lower of its neighbours shown in place: it
     // is shown when both lines it separates are, so retained code keeps its
@@ -2325,22 +2516,18 @@ impl Tiers {
             let mut tier: Vec<usize> = (0..units.len())
                 .filter(|&i| units[i].priority == priority)
                 .collect();
-            if tier.iter().any(|&i| units[i].weight > 0) {
-                // Weighted units fill in weight order (stable: source order
-                // within a weight), unweighted ones after them.
-                tier.sort_by_key(|&i| std::cmp::Reverse(units[i].weight));
-                order.extend(&tier);
-                let total = tier.iter().map(|&i| units[i].size).sum();
-                tiers.push((priority, order.len(), total));
-                continue;
-            }
-            let (mut head, mut tail) = (0, tier.len());
-            while head < tail {
-                order.push(tier[head]);
-                head += 1;
-                if head < tail {
-                    tail -= 1;
-                    order.push(tier[tail]);
+            // Stable: source order within each part.
+            tier.sort_by_key(|&i| units[i].late());
+            let on_time = tier.partition_point(|&i| !units[i].late());
+            let (tier_first, tier_late) = tier.split_at_mut(on_time);
+            for part in [tier_first, tier_late] {
+                if part.iter().any(|&i| units[i].weight > 0) {
+                    // Weighted units fill in weight order (stable: source
+                    // order within a weight), unweighted ones after them.
+                    part.sort_by_key(|&i| std::cmp::Reverse(units[i].weight));
+                    order.extend(part.iter());
+                } else {
+                    order.extend(inward(part.len()).map(|k| part[k]));
                 }
             }
             let total = tier.iter().map(|&i| units[i].size).sum();
@@ -2356,10 +2543,11 @@ impl Tiers {
             smallest_after,
             // A line an anchor ranked up is no outcome: it does not cap the
             // ordinary lines around it, or a source read that names a prompt
-            // term would show a quarter of its budget.
+            // term would show a quarter of its budget. Nor does a phrase: what
+            // it says may be told by the lines it stands among.
             diagnostics: units
                 .iter()
-                .any(|u| matches!(u.priority, 2 | 3) && !u.anchored),
+                .any(|u| matches!(u.priority, 2 | 3) && !u.anchored && !u.phrase),
         }
     }
 }
@@ -2520,9 +2708,15 @@ fn render(
 fn select(units: &[Unit<'_>], available: usize) -> Vec<usize> {
     let mut selected = vec![false; units.len()];
     let mut used = 0;
-    for priority in [4, 3, 2, 1, 0] {
+    for (priority, late) in [4, 3, 2, 1, 0]
+        .into_iter()
+        .flat_map(|p| [(p, false), (p, true)])
+    {
         for (i, unit) in units.iter().enumerate() {
-            if unit.priority == priority && unit.size <= available.saturating_sub(used) {
+            if unit.priority == priority
+                && unit.late() == late
+                && unit.size <= available.saturating_sub(used)
+            {
                 selected[i] = true;
                 used += unit.size;
             }
@@ -3158,9 +3352,15 @@ fn view(
     // its objects' short fields as a table, rather than one cut line.
     // Only where whole records cannot be selected: one is a quarter of the
     // budget or more. Rows with a diagnostic or an anchor come first.
-    let important = |value: &serde_json::Value| {
-        signal_value(value, &|s| diagnostic(&STRONG, s)).is_some()
-            || anchoring.matches(&value.to_string())
+    let rank = |value: &serde_json::Value| {
+        let says = |pattern| signal_value(value, &|s| diagnostic(pattern, s)).is_some();
+        if says(&EXPLICIT) || anchoring.matches(&value.to_string()) {
+            0
+        } else if says(&STRONG) {
+            1
+        } else {
+            2
+        }
     };
     if let Some(text) = original
         && clean::line_count(text) < data.records.len().max(2)
@@ -3169,7 +3369,7 @@ fn view(
                 .as_ref()
                 .is_some_and(|v| encoding::size(v, available / 4).is_none())
         })
-        && let Some(projection) = compact_table::projection(data, available, &important)
+        && let Some(projection) = compact_table::projection(data, available, &rank)
     {
         let omitted = projection.total - projection.shown;
         let output = frame.finish_abridged(&projection.text, omitted, projection.abridged);

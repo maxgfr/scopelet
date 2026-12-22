@@ -486,7 +486,12 @@ first occurrence of each strong diagnostic template (`error`, `failed`,
 failure without any such word: `Segmentation fault`, `undefined reference`,
 `command not found`, `No such file or directory`, `Permission denied`, `exit
 code 3`, `3 failures`, `CrashLoopBackOff`, `ECONNREFUSED`, `CONFLICT (`, `not
-ok`, a plan's `will be destroyed`; a count or code of 0 is none); repeated strong
+ok`, a plan's `will be destroyed`; a count or code of 0 is none; these phrases
+rank here only when nothing says it explicitly, and else after the next tier, so
+an explicit error keeps its context; they take a quarter of the budget at most,
+and past eight lines with one phrase only the first and the last rank here, for
+each program when up to four printed them: one hundred and fifty `No such file
+or directory` are one fact beside one compiler error); repeated strong
 diagnostics, the first occurrence of each weak template (`warning`, `warn`,
 `deprecated`) and singleton lines of a mostly folded record; context (three
 lines before and eight after a strong diagnostic, stack frames of JavaScript,
@@ -494,14 +499,15 @@ Python, Java and Go, rustc's `-->` locations, the head three and tail five
 lines) and lines with a word that only hints at a failure (`Connection reset by
 peer`, `Bad credentials`, `Module not found`), which prose uses too: they go
 before ordinary lines, below every diagnostic and its detail, and limit
-nothing; then ordinary lines. A vocabulary word inside a name does not count:
+nothing, with the same quarter of the budget and the same rule for many of one
+kind; then ordinary lines. A vocabulary word inside a name does not count:
 a match within a whitespace-delimited token that contains `/` or `::`, or
 ends with a file extension, is a path or an identifier (`src/error.rs`,
 `Error::new`, `failure.py`), not an outcome. Each tier is filled alternately
 from the head and the tail so the final summary survives a flood of early
 diagnostics. When the view carries evidence ranked above context (the second
 and third tiers: diagnostics, their located frames, and the rare lines of a
-mostly folded record, but not lines lifted by an anchor alone) and cannot show
+mostly folded record, but not lines lifted by an anchor or a phrase alone) and cannot show
 every ordinary line anyway, ordinary lines stop at a quarter of the available
 budget, so the view ends where the evidence does; an ordinary listing with
 none of it still fills the budget. Small repetitions inside a diagnostic's context stay

@@ -339,15 +339,15 @@ pub(crate) struct Projection {
 /// short scalar fields every one of them has, the rest named under
 /// `omitted_columns`, as many rows as fit. Values are exact; no field is
 /// invented.
-/// `important` marks the objects shown first (a diagnostic, an anchor); the
-/// others follow in order, and the table keeps source order.
+/// Objects are taken by `rank`, lowest first (a diagnostic, an anchor), then in
+/// order, and the table keeps source order.
 /// The table is written as `LABEL COLUMNS rows=N/TOTAL`, `constant` and
 /// `omitted_columns` lines, then CSV rows, when that is no longer than its
 /// JSON form; the rows chosen are those the JSON form fits.
 pub(crate) fn projection(
     data: &Dataset,
     limit: usize,
-    important: &dyn Fn(&Value) -> bool,
+    rank: &dyn Fn(&Value) -> u8,
 ) -> Option<Projection> {
     let (envelope, pointer, items): (
         Option<serde_json::Map<String, Value>>,
@@ -467,9 +467,8 @@ pub(crate) fn projection(
     };
     let fixed_size = head.len() + label.len() + encoding::size(&table, usize::MAX)? + 1;
     let mut size = fixed_size;
-    let order = (0..objects.len())
-        .filter(|&i| important(items[i]))
-        .chain((0..objects.len()).filter(|&i| !important(items[i])));
+    let mut order: Vec<usize> = (0..objects.len()).collect();
+    order.sort_by_cached_key(|&i| rank(items[i]));
     let mut chosen = Vec::new();
     for i in order {
         let row: Vec<&Value> = columns.iter().map(|k| &objects[i][*k]).collect();

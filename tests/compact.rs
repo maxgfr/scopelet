@@ -799,6 +799,87 @@ fn lines_that_only_hint_at_a_failure_go_before_ordinary_ones() {
     }
 }
 
+/// Many lines saying one thing are one fact: they once ranked with the only
+/// compiler error among them, and filled the view without it.
+#[test]
+fn a_flood_of_one_phrase_never_crowds_out_an_explicit_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let flood = |from: usize, line: &dyn Fn(&str) -> String| -> String {
+        (from..from + 150)
+            .map(|i| line(&letters(i)) + "\n")
+            .collect()
+    };
+    let error = "src/parser.c:88:12: error: use of undeclared identifier 'tok'\n";
+    let detail = "  88 |   return tok;\n     |          ^\n";
+    type Line = fn(&str) -> String;
+    let phrases: [Line; 8] = [
+        |w| format!("rm: build/{w}.o: No such file or directory"),
+        |w| format!("cp: assets/{w}.png: Permission denied"),
+        |w| format!("{w}.o: undefined reference to `run'"),
+        |w| format!("sh: {w}: command not found"),
+        |w| format!("not ok 12 - {w} is ready"),
+        |w| format!("2026-12-01 07:00:01 CRITICAL {w}: replica lost"),
+        |w| format!("{w} cannot be reached: connection refused"),
+        |w| format!("{w} is missing or unknown"),
+    ];
+    for (k, before) in phrases.iter().enumerate() {
+        let after = phrases[(k + 1) % phrases.len()];
+        let (before_error, after_error) = (flood(100, before), flood(500, &after));
+        let raw = format!("start\n{before_error}{error}{detail}{after_error}end\n");
+        let text = compress(dir.path(), raw.as_bytes(), 4096);
+        for line in [error, "return tok;"] {
+            assert!(text.contains(line), "{line:?} missing in:\n{text}");
+        }
+        // They are not hidden either: the first and the last stay.
+        assert!(text.contains(&before(&letters(100))), "{text}");
+        assert!(text.contains(&after(&letters(649))), "{text}");
+    }
+    // Alone, a phrase leaves the ordinary lines the whole budget: what it is
+    // about may be told by any of them.
+    let raw = format!(
+        "{}{}\n{}",
+        distinct_lines(600),
+        phrases[1]("logo"),
+        distinct_lines(600)
+    );
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("logo.png: Permission denied"), "{text}");
+    assert!(text.len() > 3000, "{text}");
+    // One failure of another program stands out of a flood in its own words.
+    let raw = format!(
+        "{}python3: can't open file 'run.py': No such file or directory\n{}",
+        flood(100, &phrases[0]),
+        flood(300, &phrases[0])
+    );
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("can't open file 'run.py'"), "{text}");
+    // As JSON lines, where each row carries its message.
+    let row = |i: usize, message: String| json!({"n": i, "at": letters(i), "message": message});
+    let rows: String = (0..301)
+        .map(|i| match i {
+            150 => row(i, error.trim().into()),
+            _ => row(i, phrases[i / 151](&letters(100 + i))),
+        })
+        .map(|row| format!("{row}\n"))
+        .collect();
+    let text = compress(dir.path(), rows.as_bytes(), 4096);
+    assert!(text.contains("undeclared identifier 'tok'"), "{text}");
+}
+
+#[test]
+fn files_a_search_could_not_read_do_not_hide_its_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied = |from: usize| -> String {
+        (from..from + 200)
+            .map(|i| format!("grep: /srv/{}/keys: Permission denied\n", letters(i)))
+            .collect()
+    };
+    let found = "/srv/app/config.toml:12:listen_port = 8443\n";
+    let raw = format!("{}{found}{}", denied(100), denied(300));
+    let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    assert!(text.contains("config.toml:12:listen_port = 8443"), "{text}");
+}
+
 #[test]
 fn diagnostic_vocabulary_and_frames_survive_noise() {
     let dir = tempfile::tempdir().unwrap();
