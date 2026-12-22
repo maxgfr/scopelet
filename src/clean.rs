@@ -22,18 +22,48 @@ pub(crate) fn line_count(text: &str) -> usize {
 /// What a terminal would have left on screen for this line: terminal control
 /// sequences removed and only the last carriage-return overwrite kept.
 pub(crate) fn line_view(line: &str) -> Cow<'_, str> {
+    line_view_keeping(line, |_| false).0
+}
+
+/// Written between the texts of one line that a carriage return separated.
+pub(crate) const REWRITTEN: char = '\u{240d}';
+
+/// `line_view` that also shows the overwritten texts `keep` selects, one per
+/// template, each followed by `REWRITTEN`: an error printed before a progress
+/// bar redrew its line is not on the screen any more, but it was reported.
+/// The second value says whether overwritten text was left out.
+pub(crate) fn line_view_keeping(line: &str, keep: impl Fn(&str) -> bool) -> (Cow<'_, str>, bool) {
     let body = body(line);
     if memchr::memchr2(0x1b, b'\r', body.as_bytes()).is_none() {
-        return Cow::Borrowed(body);
+        return (Cow::Borrowed(body), false);
     }
     let stripped = strip_escapes(body);
     // A progress bar rewrites the line with `\r`; the last non-empty segment is
     // the final state. Skipping empties keeps a trailing `\r` from blanking it.
-    let last = stripped
-        .rsplit('\r')
-        .find(|segment| !segment.is_empty())
-        .unwrap_or("");
-    Cow::Owned(last.to_owned())
+    let mut segments = stripped.split('\r').filter(|segment| !segment.is_empty());
+    let last = segments.next_back().unwrap_or("");
+    let mut view = String::new();
+    let mut hidden = false;
+    let mut shown: Vec<String> = Vec::new();
+    let mut key = String::new();
+    for segment in segments.filter(|segment| *segment != last) {
+        if keep(segment) {
+            template_into(segment, &mut key);
+            if shown.is_empty() {
+                shown.push(String::new());
+                template_into(last, &mut shown[0]);
+            }
+            if !shown.contains(&key) {
+                shown.push(key.clone());
+                view.push_str(segment);
+                view.push(REWRITTEN);
+                continue;
+            }
+        }
+        hidden = true;
+    }
+    view.push_str(last);
+    (Cow::Owned(view), hidden)
 }
 
 /// Remove ANSI CSI, OSC and two-byte escape sequences. Only ASCII bytes are
@@ -334,6 +364,31 @@ mod tests {
         assert_eq!(line_view("\x1b]0;title\x07é\x1b[K\n"), "é");
         assert_eq!(line_view("\x1b(Bx"), "x");
         assert_eq!(line_view("\x1bMx"), "x");
+    }
+
+    #[test]
+    fn overwritten_text_worth_keeping_is_shown_and_the_rest_is_reported() {
+        let view = |line| {
+            let (view, hidden) = line_view_keeping(line, |s| s.contains("error"));
+            (view.into_owned(), hidden)
+        };
+        assert_eq!(view("plain\r\n"), ("plain".into(), false));
+        assert_eq!(view("\x1b[31mred\x1b[0m\r\r\n"), ("red".into(), false));
+        assert_eq!(view("same\rsame\n"), ("same".into(), false));
+        assert_eq!(view("10%\r100%\n"), ("100%".into(), true));
+        assert_eq!(
+            view("error: disk full\r100%\n"),
+            ("error: disk full\u{240d}100%".into(), false)
+        );
+        assert_eq!(
+            view("1%\rerror: a\r2%\rerror: b\r3%\n"),
+            ("error: a\u{240d}error: b\u{240d}3%".into(), true)
+        );
+        // A counter that names errors is progress, not a new error each time.
+        assert_eq!(
+            view("1% 0 errors\r2% 0 errors\r3% 0 errors\n"),
+            ("3% 0 errors".into(), true)
+        );
     }
 
     #[test]

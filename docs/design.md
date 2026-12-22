@@ -421,7 +421,11 @@ written, so the view is rendered once per refill pass.
 
 **Display copies.** Text units are built from a display copy of each source
 line: terminal control sequences (CSI, OSC and two-byte escapes) are removed
-and only the last carriage-return segment of a rewritten line is kept. The copy
+and only the last carriage-return segment of a rewritten line is kept, after
+the overwritten ones that carry a diagnostic (one per template, each followed
+by `␍`): an error printed under a progress bar is off the screen, not
+unsaid. A line whose other segments differ from the one shown counts as
+abridged. The copy
 never changes the number of lines, so labels stay absolute and `expand --find`
 still searches the original bytes. A single line larger than the budget is cut
 on a character boundary behind `text_truncated bytes=N`, where N is the

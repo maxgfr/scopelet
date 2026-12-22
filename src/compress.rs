@@ -623,6 +623,8 @@ struct Unit<'a> {
     label: Label,
     /// Original length of a line cut behind `text_truncated`; 0 when whole.
     truncated: usize,
+    /// Text a carriage return overwrote is not shown.
+    rewritten: bool,
     /// Bytes the unit takes as written, label included.
     size: usize,
     priority: u8,
@@ -666,6 +668,7 @@ impl<'a> Unit<'a> {
             line: Some(Cow::Borrowed("")),
             label: Label::Prefix(label),
             truncated: 0,
+            rewritten: false,
             priority,
             weight: 0,
             anchored: false,
@@ -690,6 +693,7 @@ impl<'a> Unit<'a> {
             line: None,
             label,
             truncated: 0,
+            rewritten: false,
             priority,
             weight: 0,
             anchored: false,
@@ -848,6 +852,7 @@ fn units<'a>(
             line: None,
             label: Label::Prefix(String::new()),
             truncated: 0,
+            rewritten: false,
             size: encoding::size(value, limit).unwrap_or(limit + 1) + record.source.len() + 3,
             priority,
             weight: 0,
@@ -924,12 +929,21 @@ fn text_units<'a>(
         exact: bool,
         context: bool,
         nearby: bool,
+        /// A member overwrote text its view leaves out.
+        rewritten: bool,
     }
-    let mut views: Vec<Cow<'a, str>> = record
-        .text
-        .split_inclusive('\n')
-        .map(clean::line_view)
-        .collect();
+    let mut views: Vec<Cow<'a, str>> = Vec::with_capacity(clean::line_count(&record.text));
+    // Lines whose overwritten text is not shown: shown in part.
+    let mut rewritten: Vec<u32> = Vec::new();
+    for (i, line) in record.text.split_inclusive('\n').enumerate() {
+        let (view, hidden) = clean::line_view_keeping(line, |text| {
+            diagnostic(&STRONG, text) || diagnostic(&WEAK, text)
+        });
+        if hidden {
+            rewritten.push(i as u32);
+        }
+        views.push(view);
+    }
     let n = views.len();
     // A one-byte indent per line and a few labels: a text this size is shown
     // whole once identical lines fold, so nothing similar needs to.
@@ -1069,6 +1083,7 @@ fn text_units<'a>(
         i: usize,
         context: bool,
         nearby: bool,
+        rewritten: bool,
     ) {
         if slot as usize == groups.len() {
             groups.push(Group {
@@ -1078,6 +1093,7 @@ fn text_units<'a>(
                 exact: true,
                 context,
                 nearby,
+                rewritten,
             });
         } else {
             let group = &mut groups[slot as usize];
@@ -1086,6 +1102,7 @@ fn text_units<'a>(
             group.exact &= first[group.first as usize] == first[i];
             group.context |= context;
             group.nearby |= nearby;
+            group.rewritten |= rewritten;
         }
     }
     // A few repetitions inside a diagnostic's context stay in source order;
@@ -1137,7 +1154,15 @@ fn text_units<'a>(
             slot_of_first[i] = slot;
             slot
         };
-        join(&mut groups, &first, slot, i, context.get(i), nearby.get(i));
+        join(
+            &mut groups,
+            &first,
+            slot,
+            i,
+            context.get(i),
+            nearby.get(i),
+            rewritten.binary_search(&(i as u32)).is_ok(),
+        );
         owner[i] = slot;
     }
     drop(by_template);
@@ -1196,7 +1221,15 @@ fn text_units<'a>(
             slot_of_first[origin] = groups.len() as u32;
             groups.len() as u32
         };
-        join(&mut groups, &first, slot, i, context.get(i), nearby.get(i));
+        join(
+            &mut groups,
+            &first,
+            slot,
+            i,
+            context.get(i),
+            nearby.get(i),
+            rewritten.binary_search(&(i as u32)).is_ok(),
+        );
         owner[i] = slot;
     }
     drop(slot_of_first);
@@ -1231,7 +1264,8 @@ fn text_units<'a>(
     while i < n {
         let slot = owner[i] as usize;
         let group = &groups[slot];
-        let (first_line, last, count, exact, near) = if folds[slot] {
+        let overwritten = |i: usize| rewritten.binary_search(&(i as u32)).is_ok();
+        let (first_line, last, count, exact, near, rewritten) = if folds[slot] {
             if group.first as usize != i {
                 i += 1;
                 continue;
@@ -1242,6 +1276,7 @@ fn text_units<'a>(
                 group.count as usize,
                 group.exact,
                 group.nearby,
+                group.rewritten,
             )
         } else {
             // Unfolded members still merge with contiguous identical lines.
@@ -1249,7 +1284,8 @@ fn text_units<'a>(
             while j + 1 < n && owner[j + 1] as usize == slot && first[j + 1] == first[i] {
                 j += 1;
             }
-            (i, j, j + 1 - i, true, nearby.any(i..=j))
+            let rewritten = (i..=j).any(overwritten);
+            (i, j, j + 1 - i, true, nearby.any(i..=j), rewritten)
         };
         let priority = if first_line == 0 || last + 1 == n {
             4
@@ -1321,6 +1357,7 @@ fn text_units<'a>(
             line
         };
         let mut unit = Unit::text(record, label, view, raw, priority, limit, bare);
+        unit.rewritten = rewritten;
         if let Some(section) = generated.get(&i) {
             let source = if bare {
                 String::new()
@@ -2684,13 +2721,18 @@ fn files_view(
     (output.len() <= budget).then_some((output, kept))
 }
 
-/// Selected units shown in part: lines cut behind `text_truncated`, and
-/// `similar=N` groups, whose members differ from the line shown (an exact
-/// `repeat=N` hides nothing).
+/// Selected units shown in part: lines cut behind `text_truncated`, lines
+/// whose carriage returns overwrote text that is not shown, and `similar=N`
+/// groups, whose members differ from the line shown (an exact `repeat=N`
+/// hides nothing).
 fn cut(units: &[Unit<'_>], selected: &[usize]) -> usize {
     selected
         .iter()
-        .filter(|&&i| units[i].truncated > 0 || matches!(units[i].label, Label::Similar { .. }))
+        .filter(|&&i| {
+            units[i].truncated > 0
+                || units[i].rewritten
+                || matches!(units[i].label, Label::Similar { .. })
+        })
         .count()
 }
 
