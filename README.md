@@ -267,7 +267,7 @@ until a new campaign replaces them.
 Every stored item is a synced temporary renamed into place, and every read is
 checked against its content hash, so an interrupted write yields a missing or
 rejected item, never a wrong one. Sending the same output twice reuses the
-stored original by address instead of reading and re-hashing it.
+stored original, and repairs it if it was damaged in between.
 
 > [!IMPORTANT]
 > **Bytes are not tokens, and none of the numbers above is a bill.** The

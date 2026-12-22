@@ -116,11 +116,10 @@ fn streaming_serialization_preserves_hashes_and_rejects_corruption() {
     fs::write(&path, b"corrupted").unwrap();
     assert_eq!(store.put_json(&value).unwrap(), expected);
     assert_eq!(store.get(&expected).unwrap(), serialized);
-    // Same-length damage is reused by address and rejected on the read that matters.
+    // Same-length damage is rejected on read, and repaired as well.
     let mut altered = serialized.clone();
     altered[0] ^= 1;
     fs::write(&path, &altered).unwrap();
-    assert_eq!(store.put_json(&value).unwrap(), expected);
     assert!(
         store
             .get(&expected)
@@ -128,6 +127,8 @@ fn streaming_serialization_preserves_hashes_and_rejects_corruption() {
             .to_string()
             .contains("integrity")
     );
+    assert_eq!(store.put_json(&value).unwrap(), expected);
+    assert_eq!(store.get(&expected).unwrap(), serialized);
 }
 
 #[test]

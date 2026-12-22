@@ -222,18 +222,45 @@ fn republishing_stored_bytes_reuses_the_item_and_replaces_a_truncated_one() {
     fs::write(&path, &bytes[..7]).unwrap();
     assert_eq!(store.put("blob", &bytes).unwrap(), id);
     assert_eq!(store.get(&id).unwrap(), bytes);
-    // A same-length corruption is still caught where it matters: on read.
-    let mut altered = bytes.clone();
-    altered[0] ^= 1;
-    fs::write(&path, &altered).unwrap();
-    assert_eq!(store.put("blob", &bytes).unwrap(), id);
-    assert!(
-        store
-            .get(&id)
-            .unwrap_err()
-            .to_string()
-            .contains("integrity")
-    );
+}
+
+#[test]
+fn storing_an_output_again_repairs_its_damaged_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
+    // Longer than one read, so damage past the first chunk counts too.
+    let bytes = b"original evidence\n".repeat(20_000);
+    let blob = store.put("blob", &bytes).unwrap();
+    let value = serde_json::json!({"rows": vec!["original evidence"; 20_000]});
+    let artifact = store.put_json(&value).unwrap();
+    for id in [&blob, &artifact] {
+        let (kind, hash) = id.split_once(':').unwrap();
+        let path = dir.path().join(format!("{kind}s")).join(hash);
+        let intact = fs::read(&path).unwrap();
+        for at in [0, intact.len() / 2, intact.len() - 1] {
+            let mut altered = intact.clone();
+            altered[at] ^= 1;
+            fs::write(&path, &altered).unwrap();
+            // Read alone, it is rejected; its bytes at hand, it is repaired.
+            let error = store.get(id).unwrap_err().to_string();
+            assert!(error.contains("integrity"), "{error}");
+            let again = match kind {
+                "blob" => store.put("blob", &bytes),
+                _ => store.put_json(&value),
+            };
+            assert_eq!(&again.unwrap(), id);
+            assert_eq!(store.get(id).unwrap(), intact, "{kind} damaged at {at}");
+        }
+        // Nothing is left behind by a repair.
+        let items = fs::read_dir(path.parent().unwrap()).unwrap();
+        let names = items.map(|i| i.unwrap().file_name().into_string().unwrap());
+        assert_eq!(
+            names
+                .filter(|n| !n.starts_with(".git") && n != ".ignore")
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]

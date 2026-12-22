@@ -206,6 +206,43 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Whether a file holds exactly `bytes`.
+fn same_bytes(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0; 65536];
+    let mut rest = bytes;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(rest.is_empty());
+        }
+        let Some(tail) = rest.strip_prefix(&buffer[..n]) else {
+            return Ok(false);
+        };
+        rest = tail;
+    }
+}
+
+/// Publish a complete temporary under its name. An item already there (one
+/// another process published meanwhile, or a damaged one) stays only when it
+/// is `intact`; it is replaced by a rename, so a reader never misses it.
+fn publish(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    intact: impl Fn() -> Result<bool>,
+) -> Result<()> {
+    flush(temp.as_file())?;
+    if let Err(error) = temp.persist_noclobber(path) {
+        if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.error.into());
+        }
+        if !intact()? {
+            error.file.persist(path)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
@@ -237,29 +274,20 @@ impl Store {
         let hash = hash_json(value, temp.as_file_mut())?;
         let id = format!("artifact:{hash}");
         let path = self.location(&id)?;
-        if self.reuse(&path, temp.as_file().metadata()?.len())? {
-            return Ok(id);
-        }
-        flush(temp.as_file())?;
-        if let Err(error) = temp.persist_noclobber(&path) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.error.into());
-            }
-            self.verify(&id)?;
+        let intact = || self.intact(&id);
+        if !self.reuse(&path, temp.as_file().metadata()?.len(), intact)? {
+            publish(temp, &path, intact)?;
         }
         Ok(id)
     }
 
-    /// Reuse an already published item instead of re-reading it.
+    /// Reuse an already published item when it is `intact`.
     ///
-    /// The path is the item's content address, so a regular file of the right
-    /// length is the item; every read still checks the hash, so a damaged file
-    /// is rejected when it is used, never returned. Re-reading and re-hashing
-    /// it here cost as much as the original capture (a second pass over a
-    /// 32 MiB stream) for a check that reads already make. A file of the wrong
-    /// length is an interrupted or truncated publication: drop it and let the
-    /// caller publish the complete item again.
-    fn reuse(&self, path: &Path, length: u64) -> Result<bool> {
+    /// A damaged file (cut short, or altered at the same length) is not the
+    /// item its name says: every read rejects it, so a view that named it
+    /// would have no original although its bytes are at hand. The caller then
+    /// publishes the item again in its place.
+    fn reuse(&self, path: &Path, length: u64, intact: impl Fn() -> Result<bool>) -> Result<bool> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -270,8 +298,7 @@ impl Store {
             "cache item is a symlink"
         );
         ensure!(metadata.is_file(), "cache item is not a regular file");
-        if metadata.len() != length {
-            fs::remove_file(path)?;
+        if metadata.len() != length || !intact()? {
             return Ok(false);
         }
         fs::File::open(path)?.set_modified(SystemTime::now())?;
@@ -279,6 +306,12 @@ impl Store {
     }
 
     fn verify(&self, id: &str) -> Result<()> {
+        ensure!(self.intact(id)?, "cache integrity mismatch for {id}");
+        Ok(())
+    }
+
+    /// Whether a stored item has the bytes its name is the hash of.
+    fn intact(&self, id: &str) -> Result<bool> {
         let path = self.location(id)?;
         ensure!(
             !fs::symlink_metadata(&path)?.file_type().is_symlink(),
@@ -302,11 +335,7 @@ impl Store {
             ensure!(count <= MAX_STORE_FILE, "stored item exceeds limit");
             hash.update(&buf[..n]);
         }
-        ensure!(
-            id.ends_with(&format!("{:x}", hash.finalize())),
-            "cache integrity mismatch for {id}"
-        );
-        Ok(())
+        Ok(id.ends_with(&format!("{:x}", hash.finalize())))
     }
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
         let root = cache_root(path);
@@ -352,7 +381,10 @@ impl Store {
         );
         let id = format!("{kind}:{}", digest(bytes));
         let path = self.location(&id)?;
-        if self.reuse(&path, bytes.len() as u64)? {
+        // Compared with the bytes at hand, which the name is the hash of:
+        // as strict as hashing the file, for a fraction of its cost.
+        let intact = || same_bytes(&path, bytes);
+        if self.reuse(&path, bytes.len() as u64, intact)? {
             return Ok(id);
         }
         let mut temp = tempfile::Builder::new()
@@ -360,16 +392,7 @@ impl Store {
             .rand_bytes(12)
             .tempfile_in(path.parent().unwrap())?;
         temp.write_all(bytes)?;
-        flush(temp.as_file())?;
-        if let Err(error) = temp.persist_noclobber(&path) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.error.into());
-            }
-            ensure!(
-                self.get(&id)? == bytes,
-                "concurrent cache integrity mismatch"
-            );
-        }
+        publish(temp, &path, intact)?;
         Ok(id)
     }
 
