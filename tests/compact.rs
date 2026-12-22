@@ -298,8 +298,49 @@ fn progress_bars_show_only_their_final_state() {
     let text = compress(dir.path(), raw.as_bytes(), 4096);
     assert!(text.contains("\n1002 100% done\n"), "{text}");
     assert!(!text.contains("10%"), "{text}");
+    // The states it overwrote are not shown: the line is shown in part.
+    assert!(
+        first_line(&text).contains(" omitted=0 abridged=1;"),
+        "{text}"
+    );
     assert!(text.contains("\n2-1001 repeat=1000 building\n"), "{text}");
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
+}
+
+/// A carriage return overwrites what a terminal shows, not what was printed.
+/// An error under the next progress redraw was dropped and its line counted
+/// as shown whole; a text whose only line ends are carriage returns became
+/// its last row in a view called complete.
+#[test]
+fn text_overwritten_by_a_carriage_return_is_never_dropped_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise = "building\n".repeat(1000);
+    let raw = format!(
+        "{noise}10%\r\x1b[31merror\x1b[0m: disk full on /dev/sda1\r50%\r100% done\n{noise}"
+    );
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(
+        text.contains("\n1001 error: disk full on /dev/sda1\u{240d}100% done\n"),
+        "{text}"
+    );
+    assert!(
+        first_line(&text).contains(" omitted=0 abridged=1;"),
+        "{text}"
+    );
+    assert_eq!(original(dir.path(), &text), raw.as_bytes());
+
+    let rows: Vec<String> = (0..400)
+        .map(|i| format!("row {i},value {}", i * 7))
+        .collect();
+    let raw = rows.join("\r");
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(
+        first_line(&text).contains(" omitted=0 abridged=1;"),
+        "{text}"
+    );
+    // A line that overwrote nothing visible hides nothing.
+    let text = compress(dir.path(), "step\r\r\n".repeat(1000).as_bytes(), 4096);
+    assert!(first_line(&text).contains(" complete]"), "{text}");
 }
 
 #[test]
