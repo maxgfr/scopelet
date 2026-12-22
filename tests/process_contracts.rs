@@ -257,6 +257,30 @@ fn large_output_is_captured_at_pipe_speed() {
     );
 }
 
+/// The documented order: stdout whole, then stderr, unless the command joined
+/// them itself.
+#[test]
+fn a_run_prints_stdout_then_stderr_and_a_joined_stream_in_order() {
+    let home = tempfile::tempdir().unwrap();
+    let script = "echo o1; echo e1 >&2; echo o2; echo e2 >&2";
+    let run = |inner: String| {
+        let output = Command::new("sh")
+            .env("HOME", home.path())
+            .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+            .args([
+                "-c",
+                "\"$0\" run --auto -- sh -c \"$1\" 2>&1",
+                env!("CARGO_BIN_EXE_scopelet"),
+                &inner,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(run(script.into()), "o1\no2\ne1\ne2\n");
+    assert_eq!(run(format!("{{ {script}; }} 2>&1")), "o1\ne1\no2\ne2\n");
+}
+
 /// The binary turns SIGINT, SIGTERM and SIGHUP into a cancellation, even when
 /// its caller ignored them (`nohup`, a background job): the wrapped command's
 /// group is stopped and `run --auto` exits 130 instead of dying or hanging.

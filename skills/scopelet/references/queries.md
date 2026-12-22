@@ -144,7 +144,9 @@ Commands run once, without a shell unless the command explicitly invokes one.
 Only run commands authorized for the task. stdin is closed; use native tools for
 interactive commands. Exit codes survive; 124=timeout, 130=interrupted.
 A capture cap marks output incomplete while the command continues. Parse errors
-return raw references and the original command exit status. stdout/stderr are separate; interleaving is not reconstructed.
+return raw references and the original command exit status. stdout/stderr are separate; interleaving is not reconstructed: `run --auto`
+prints all of stdout, then all of stderr. When the order of the two matters,
+wrap a shell command that joins them (`sh -c 'make 2>&1'`).
 Failed commands present blocks from the end first. Unknown output stays exact
 and paginated; no success is inferred by deleting apparent noise. Original
 capture is capped at 32 MiB per stream: past it the first and the last 16 MiB

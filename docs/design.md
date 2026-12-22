@@ -221,7 +221,14 @@ the native command still reads the current file and enforces host permissions.
 A file growing after the check stays correct, though that read may miss savings.
 
 `run --auto` executes once and returns stdout/stderr independently, preserving
-exit status. A program that cannot start answers as a shell does: 127 (not
+exit status. It writes all of stdout, then all of stderr, when the command has
+ended, so a caller that joins both sees them in that order and not as the command
+alternated them. That order cannot be rebuilt: the two pipes carry no common
+clock, a program buffers its stdout by blocks once it is not a terminal, and what
+is read first from two pipes that are both full depends on the scheduler, so
+any interleaving shown would be a guess presented as a fact. Nor are the streams
+merged, which would change what a redirection means. A command that ends in `2>&1`
+writes one stream and keeps its order, through Scopelet too. A program that cannot start answers as a shell does: 127 (not
 found) or 126 (not executable) and one line on stderr. Failed storage/compression returns captured native bytes; the
 command is never rerun. Its stdin remains closed, so only noninteractive commands
 belong in this path. The Codex adapter only wraps the shell subset described

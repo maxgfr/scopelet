@@ -122,7 +122,10 @@ enum Cmd {
     },
     /// Run once, preserve original stdout/stderr, and return bounded excerpts.
     Run {
-        /// Adaptive stream output for automatic hooks; preserve small outputs verbatim.
+        /// Adaptive stream output for automatic hooks; preserve small outputs
+        /// verbatim. All of stdout is written, then all of stderr: the order
+        /// in which the command alternated them is not known. Add 2>&1 to the
+        /// command when it matters.
         #[arg(long, conflicts_with_all = ["focus", "format", "mode", "output"])]
         auto: bool,
         #[arg(long, value_enum, default_value = "json")]
