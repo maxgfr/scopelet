@@ -2391,6 +2391,142 @@ fn the_count_of_failures_is_the_one_the_runner_printed() {
     );
 }
 
+/// Totals that count no failure, printed by a test or by the command after:
+/// what only a failed run prints stands above them, and it is right.
+#[test]
+fn totals_of_another_run_never_clear_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let nested = format!("running 1 test\ntest inner::works ... ok\n\n{ok}\n");
+    let nested_failure = "running 1 test\ntest inner::fails ... FAILED\n\nfailures:\n\n---- inner::fails stdout ----\ninner\n\n\nfailures:\n    inner::fails\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n";
+    // Each failed test with what it printed, and the list and result unless
+    // the output was cut before them.
+    let cargo = |tests: &[(&str, &str)], cut: bool| {
+        let n = tests.len();
+        let flagged: String = tests
+            .iter()
+            .map(|(name, _)| format!("test {name} ... FAILED\n"))
+            .collect();
+        let blocks: String = tests
+            .iter()
+            .enumerate()
+            .map(|(i, (name, printed))| format!("---- {name} stdout ----\n{printed}\nthread '{name}' (71) panicked at src/lib.rs:{}:5:\nboom\n\n", i + 20))
+            .collect();
+        let names: String = tests
+            .iter()
+            .map(|(name, _)| format!("    {name}\n"))
+            .collect();
+        let end = if cut {
+            String::new()
+        } else {
+            format!(
+                "\nfailures:\n{names}\ntest result: FAILED. 200 passed; {n} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            )
+        };
+        format!(
+            "running {} tests\n{}{flagged}\nfailures:\n\n{blocks}{end}",
+            200 + n,
+            passes(200)
+        )
+    };
+    let both = "failed=2: tests::a (src/lib.rs:20), tests::b (src/lib.rs:21)";
+    let jest = |printed: &str| {
+        let files = |from: usize| -> String {
+            (from..from + 100)
+                .map(|i| format!("PASS src/{}.test.js\n", letters(i)))
+                .collect()
+        };
+        format!(
+            "{}FAIL src/cart.test.js\n  \u{25cf} cart \u{203a} totals\n\n      at Object.toBe (src/cart.test.js:17:22)\n\n{printed}{}\nTest Suites: 1 failed, 200 passed, 201 total\nTests:       1 failed, 600 passed, 601 total\n",
+            files(0),
+            files(100)
+        )
+    };
+    let cart = "failed=1: cart \u{203a} totals (src/cart.test.js:17)";
+    let go = |end: &str| {
+        format!(
+            "{}=== RUN   TestA\n    x_test.go:10: got 1, want 2\n--- FAIL: TestA (0.00s)\n{end}",
+            passes(600)
+        )
+    };
+    let test_a = "failed=1: TestA (x_test.go:10)";
+    let vitest = format!(
+        " RUN  v4.1.0 /work\n\n{}\u{23af}\u{23af}\u{23af} Failed Tests 1 \u{23af}\u{23af}\u{23af}\n\n FAIL  src/b.test.ts > adds\nAssertionError: no\n \u{276f} src/b.test.ts:7:3\n\n Test Files  30 passed (30)\n      Tests  90 passed (90)\n",
+        passes(600)
+    );
+    for (case, raw, expected) in [
+        (
+            "a failed test ran a suite that passed",
+            cargo(&[("tests::a", &nested)], false),
+            "failed=1: tests::a (src/lib.rs:20)",
+        ),
+        (
+            "a failed test ran a suite that failed",
+            cargo(&[("tests::a", nested_failure), ("tests::b", "")], false),
+            // The panic below the inner failure is not located for sure.
+            "failed=2: tests::a, tests::b (src/lib.rs:21)",
+        ),
+        (
+            "a failed test printed a result, cut",
+            cargo(&[("tests::a", ""), ("tests::b", ok)], true),
+            both,
+        ),
+        (
+            "a failed test printed a heading, cut",
+            cargo(
+                &[("tests::a", "successes:\n    none yet"), ("tests::b", "")],
+                true,
+            ),
+            both,
+        ),
+        (
+            "pytest, totals inside the summary",
+            format!(
+                "{}=========================== short test summary info ============================\nFAILED tests/test_a.py::test_x - assert 1 == 2\n3 passed in 0.02s\n==================== 1 failed, 600 passed in 3.21s ====================\n",
+                passes(600)
+            ),
+            "failed=1: tests/test_a.py::test_x",
+        ),
+        (
+            "jest, a child run",
+            jest(
+                "PASS fixtures/inner.test.js\n\nTest Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\n",
+            ),
+            cart,
+        ),
+        (
+            "jest, a log line",
+            jest("Tests: 0 failed, 12 passed (smoke report of the staging deploy)\n"),
+            cart,
+        ),
+        (
+            "vitest, another run",
+            vitest,
+            "failed=1: src/b.test.ts > adds (src/b.test.ts:7)",
+        ),
+        ("go, a log line", go("FAIL\nsmoke check:\nPASS\n"), test_a),
+        (
+            "go, a second binary",
+            go("FAIL\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nPASS\n"),
+            test_a,
+        ),
+        (
+            "go, a package after a binary",
+            go("FAIL\nok  \texample.com/b\t0.1s\n"),
+            test_a,
+        ),
+        (
+            "go, a second binary after a panic",
+            go("panic: boom [recovered]\n\n=== RUN   TestB\n--- PASS: TestB (0.00s)\nPASS\n"),
+            test_a,
+        ),
+    ] {
+        let text = test_view(dir.path(), &raw);
+        assert_eq!(action_line(&text), Some(expected), "{case}: {text}");
+        assert!(compress::failure_signature(&raw).is_some(), "{case}");
+    }
+}
+
 /// Five failures are named and the rest counted; output no runner format
 /// matches gets no line rather than a guess, and only test views get one.
 #[test]

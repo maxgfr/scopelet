@@ -1374,7 +1374,12 @@ fn loop_note(event: &Value, name: &str, cache: Cache<'_>, out: &mut Value) {
     if text.len() > MAX_INPUT {
         return;
     }
-    let Some((signature, label)) = compress::failure_signature(&text) else {
+    let signature = if failed {
+        compress::failed_command_signature(&text)
+    } else {
+        compress::failure_signature(&text)
+    };
+    let Some((signature, label)) = signature else {
         return;
     };
     let Some(key) = context_key(event) else {

@@ -669,7 +669,9 @@ an exception type opening a line, pytest's `E   `, `npm ERR!`), read on the
 display copy and masked by template, so timings, counters and addresses do
 not make a new failure while a different failing test or message does. A
 passing run, whose summaries count `0 failed`, has no failure, and the errors
-its tests print are not read as one. Failures are
+its tests print are not read as one, unless the command itself failed and no
+failed test is named: then something else failed it (a coverage threshold, an
+error outside every test), and those lines are where it says so. Failures are
 keyed by program and counted in the context's private state (at most 32 per
 turn). A subagent's context starts one turn at its `SubagentStart` and keeps
 it for its whole life, since a subagent works on one task and gets no prompt
@@ -714,7 +716,13 @@ printed one (`test result: FAILED. 2 passed; 1 failed`, `1 failed, 4 passed in
 0.3s`, jest's and vitest's `Tests` line), and a run it counts no failure in
 names none: a passing test's output comes in the same shapes (`cargo test --
 --show-output` prints a `---- name stdout ----` block for each, a log line reads
-`ERROR app.db - ...`, jest titles a deprecation `●`). A name therefore needs
+`ERROR app.db - ...`, jest titles a deprecation `●`). Totals come in a test's
+output as well, when it runs another suite or checks a parser of such lines, and
+from the command after. So when they count no failure below what only a failed
+run prints (a `FAILED` test or a block under `failures:`, pytest's summary, a
+file jest marks `FAIL`, vitest's `Failed` rule, Go's `FAIL`), the failure is
+trusted and the totals are taken for another run's; so is a cargo result that
+lists failures without the one above it. A name needs
 evidence: cargo's own list or its `failures:` section, pytest's summary (or a
 test ID where its heading was cut off), a file jest marks `FAIL`, vitest's
 `Failed` rule, a Go package whose line is not `ok`. Recognized: cargo test (`---- name stdout

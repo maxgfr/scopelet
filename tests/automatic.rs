@@ -2750,6 +2750,39 @@ fn a_failure_recurring_within_a_turn_gets_one_loop_note() {
     assert!(!journal.contains("parse::fails"), "{journal}");
 }
 
+/// A command can fail while its totals count no failed test: a coverage
+/// threshold, an error outside every test. The third time is a loop as well.
+#[test]
+fn a_failed_command_whose_tests_passed_gets_its_loop_note() {
+    let dir = tempfile::tempdir().unwrap();
+    for (session, command, output, label) in [
+        (
+            "c1",
+            "pytest --cov",
+            "============================= test session starts ==============================\ncollected 4 items\n\nFAIL Required test coverage of 90% not reached. Total coverage: 70.00%\n============================== 4 passed in 0.31s ===============================\n",
+            "FAIL Required test coverage",
+        ),
+        (
+            "c2",
+            "npx vitest run",
+            " RUN  v1.6.0 /work\n\nVitest caught 1 unhandled error during the test run.\nError: database handle leaked\n \u{276f} src/db.ts:12:9\n\n Test Files  2 passed (2)\n      Tests  6 passed (6)\n     Errors  1 error\n",
+            "Error: database handle leaked",
+        ),
+    ] {
+        let run = || hook(dir.path(), "claude", failed_bash(session, command, output));
+        assert_eq!(run(), json!({}), "{command}");
+        assert_eq!(run(), json!({}), "{command}");
+        let third = run();
+        let text = note(&third).unwrap_or_else(|| panic!("no note for {command}"));
+        assert!(text.contains(label), "{text}");
+        // Exit 0: the run passed, whatever it printed.
+        for _ in 0..4 {
+            let event = bash_result(&format!("{session}-ok"), command, output);
+            assert_eq!(note(&hook(dir.path(), "claude", event)), None, "{command}");
+        }
+    }
+}
+
 /// The note sits beside a replaced output without changing it, and neither
 /// `SCOPELET_LOOPGUARD=0` nor mode off gives one.
 #[test]
