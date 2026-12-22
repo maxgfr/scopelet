@@ -472,6 +472,111 @@ fn template_folding_keeps_the_rare_line_visible_among_noise() {
 /// Lines that differ only by their numbers are the evidence when the text
 /// fits: only identical lines fold. A text too large still folds them.
 #[test]
+fn the_odd_number_among_similar_lines_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    // No word of these lines reports a failure: only the number does.
+    type Line = fn(usize, bool) -> String;
+    let cases: [(&str, Line); 5] = [
+        ("\" 500 ", |i, odd| {
+            let status = if odd { 500 } else { 200 };
+            format!(
+                "10.0.0.9 [12:00:{:02}] \"GET /items/{i}\" {status} {}",
+                i % 60,
+                900 + i * 7
+            )
+        }),
+        ("code 3", |i, odd| {
+            format!(
+                "job {i} exited with code {} after {i}ms",
+                if odd { 3 } else { 0 }
+            )
+        }),
+        ("ready=0", |i, odd| {
+            format!("pod web-{i} ready={} age={}h", usize::from(!odd), i + 4)
+        }),
+        ("2 skipped", |i, odd| {
+            format!("suite {i}: 40 passed, {} skipped", if odd { 2 } else { 0 })
+        }),
+        // A few ordinary values do not hide the rare one.
+        ("status=503", |i, odd| {
+            let status = if odd { 503 } else { [200, 204, 304][i % 3] };
+            format!("request {i} status={status} bytes={}", i * 31)
+        }),
+    ];
+    for (evidence, line) in cases {
+        for odd in [0, 1, 437, 898, 899] {
+            let raw: String = (0..900).map(|i| line(i, i == odd) + "\n").collect();
+            let output = compress(dir.path(), raw.as_bytes(), 4096);
+            assert!(
+                output.contains(evidence),
+                "{evidence:?} at line {} is not shown:\n{output}",
+                odd + 1
+            );
+            assert!(output.contains(" similar=899 "), "{output}");
+            assert!(output.len() < 512, "{output}");
+            assert_eq!(original(dir.path(), &output), raw.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn numbers_that_only_count_or_tell_the_time_still_fold_together() {
+    let dir = tempfile::tempdir().unwrap();
+    for (raw, folded) in [
+        // Counters, sizes and durations: no value is the usual one.
+        (
+            (0..900)
+                .map(|i| format!("chunk {i} of 900: {} bytes in {}ms\n", i * 7 % 501, i % 40))
+                .collect::<String>(),
+            " similar=900 ",
+        ),
+        // The hour turns over near the end; a duration is a measurement.
+        (
+            (0..900)
+                .map(|i| {
+                    let (hour, minute) = if i < 850 { (23, i / 15) } else { (0, 0) };
+                    let spent = u8::from(i % 97 == 0);
+                    format!(
+                        "{hour:02}:{minute:02}:{:02} tick {i} in {spent}ms\n",
+                        i % 60
+                    )
+                })
+                .collect(),
+            " similar=900 ",
+        ),
+    ] {
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        assert_eq!(output.lines().count(), 2, "{output}");
+        assert!(output.contains(folded), "{output}");
+    }
+}
+
+#[test]
+fn odd_numbers_never_flood_the_view_or_crowd_out_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    // Forty shapes of line, each with rare values in several places.
+    let mut raw = String::new();
+    for i in 0..8000 {
+        let rare = |n: usize| if i % 97 == n { 1 + i % 5 } else { 0 };
+        raw += &format!(
+            "{} row {i} {} {} {} {}\n",
+            letters(100 + i % 40),
+            rare(1),
+            rare(2),
+            rare(3),
+            rare(4)
+        );
+        if i == 4000 {
+            raw += "error: checksum mismatch\n  expected 0xaa\n  received 0xbb\n";
+        }
+    }
+    let output = compress(dir.path(), raw.as_bytes(), 4096);
+    for evidence in ["error: checksum mismatch", "expected 0xaa", "received 0xbb"] {
+        assert!(output.contains(evidence), "{output}");
+    }
+}
+
+#[test]
 fn similar_lines_fold_only_when_the_text_does_not_fit() {
     let dir = tempfile::tempdir().unwrap();
     let run = |failures: usize| {

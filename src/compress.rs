@@ -34,6 +34,13 @@ const TRUNCATED_PREFIX: usize = 1024;
 /// A repeated line inside a diagnostic's context stays in source order below
 /// this count, so a short stutter next to an error still reads as a sequence.
 const FOLD_IN_CONTEXT: usize = 8;
+/// Lines of one template before a number in it can have a usual value, and
+/// the share of them below which a value is rare, as a divisor.
+const ODD_MIN_LINES: u32 = 10;
+const ODD_SHARE: u32 = 10;
+/// Values a number may take and still be a state (a status, an exit code)
+/// rather than a counter; also the rare values one template shows apart.
+const ODD_VALUES: usize = 8;
 /// Smallest record in which "almost everything repeats" is a meaningful claim.
 const FOLD_MAJORITY_MIN_LINES: usize = 20;
 /// Share of a record that must be folded before its singletons are promoted,
@@ -631,7 +638,8 @@ struct Unit<'a> {
     /// Order inside its tier when nonzero: higher first (a diff's files by
     /// change density). Zero keeps head and tail alternation.
     weight: u16,
-    /// Ranked up by a relevance anchor: relevant, not a diagnostic.
+    /// Ranked up by a relevance anchor or a rare number: relevant, not a
+    /// diagnostic.
     anchored: bool,
 }
 
@@ -890,6 +898,127 @@ impl Bits {
     }
 }
 
+/// The rare numbers of the groups in `slots`, whose members share a template:
+/// for each group that has some, their places among the template's masked parts
+/// and their values. A place that takes few values holds a state, and a value
+/// few lines have there is what tells them from the rest: the one `500` among
+/// nine hundred `200`. One that takes many holds a counter, a size or an id.
+/// Times are neither: the hour turning over is not news.
+fn odd_numbers(
+    views: &[Cow<'_, str>],
+    first: &[u32],
+    owner: &[u32],
+    slots: impl Iterator<Item = (u32, u32)>,
+) -> HashMap<u32, Vec<(usize, String)>> {
+    /// The values seen at one place, each by a line and its range there with
+    /// the number of lines that have it; None once they are too many.
+    type Values = Option<Vec<(u32, (u32, u32), u32)>>;
+    struct Places {
+        lines: u32,
+        values: Vec<Values>,
+        /// Places still followed; none is left soon after a group's first
+        /// lines when all its numbers count something.
+        live: usize,
+        started: bool,
+    }
+    let mut groups: HashMap<u32, Places> = slots
+        .map(|(slot, lines)| {
+            let places = Places {
+                lines,
+                values: Vec::new(),
+                live: 0,
+                started: false,
+            };
+            (slot, places)
+        })
+        .collect();
+    let mut odd = HashMap::default();
+    if groups.is_empty() {
+        return odd;
+    }
+    let mut copies = vec![0u32; views.len()];
+    for &origin in first {
+        copies[origin as usize] += 1;
+    }
+    let (mut key, mut numbers) = (String::new(), Vec::new());
+    for (i, view) in views.iter().enumerate() {
+        if first[i] as usize != i {
+            continue;
+        }
+        let Some(places) = groups.get_mut(&owner[i]) else {
+            continue;
+        };
+        if places.started && places.live == 0 {
+            continue;
+        }
+        clean::numbers_into(view, &mut key, &mut numbers);
+        if !places.started {
+            places.started = true;
+            let times = clean::timestamps(view);
+            places.values = numbers
+                .iter()
+                .map(|number| {
+                    let (start, _) = (*number)?;
+                    (!times.iter().any(|t| t.contains(&(start as usize)))).then(Vec::new)
+                })
+                .collect();
+            places.live = places.values.iter().flatten().count();
+        }
+        let most = ODD_VALUES.min(places.lines as usize / 4);
+        for (values, number) in places.values.iter_mut().zip(&numbers) {
+            let Some(seen) = values else { continue };
+            let text = |line: u32, (start, end): (u32, u32)| {
+                &views[line as usize][start as usize..end as usize]
+            };
+            let known = number.map(|range| {
+                let value = text(i as u32, range);
+                (range, seen.iter().position(|v| text(v.0, v.1) == value))
+            });
+            match known {
+                Some((_, Some(at))) => seen[at].2 += copies[i],
+                Some((range, None)) if seen.len() < most => seen.push((i as u32, range, copies[i])),
+                _ => {
+                    *values = None;
+                    places.live -= 1;
+                }
+            }
+        }
+    }
+    for (slot, places) in groups {
+        let mut rare: Vec<(u32, usize, Vec<String>)> = places
+            .values
+            .into_iter()
+            .enumerate()
+            .filter_map(|(place, values)| {
+                let values: Vec<_> = values?
+                    .into_iter()
+                    .filter(|v| v.2 * ODD_SHARE <= places.lines)
+                    .collect();
+                let lines = values.iter().map(|v| v.2).sum();
+                let texts = values
+                    .iter()
+                    .map(|&(line, (start, end), _)| {
+                        views[line as usize][start as usize..end as usize].to_owned()
+                    })
+                    .collect::<Vec<_>>();
+                (!texts.is_empty()).then_some((lines, place, texts))
+            })
+            .collect();
+        // The rarest first, as many as the group may show apart.
+        rare.sort();
+        let mut kept = Vec::new();
+        for (_, place, texts) in rare {
+            if kept.len() + texts.len() <= ODD_VALUES {
+                kept.extend(texts.into_iter().map(|text| (place, text)));
+            }
+        }
+        if !kept.is_empty() {
+            odd.insert(slot, kept);
+        }
+    }
+    odd
+}
+
 /// Text units work on display copies of the lines (terminal control
 /// sequences and carriage-return overwrites removed) while labels stay
 /// absolute source lines. Identical lines fold into their first occurrence
@@ -1085,16 +1214,19 @@ fn text_units<'a>(
         nearby: bool,
         rewritten: bool,
     ) {
+        let started = Group {
+            first: i as u32,
+            last: i as u32,
+            count: 1,
+            exact: true,
+            context,
+            nearby,
+            rewritten,
+        };
         if slot as usize == groups.len() {
-            groups.push(Group {
-                first: i as u32,
-                last: i as u32,
-                count: 1,
-                exact: true,
-                context,
-                nearby,
-                rewritten,
-            });
+            groups.push(started);
+        } else if groups[slot as usize].count == 0 {
+            groups[slot as usize] = started;
         } else {
             let group = &mut groups[slot as usize];
             group.last = i as u32;
@@ -1165,8 +1297,57 @@ fn text_units<'a>(
         );
         owner[i] = slot;
     }
-    drop(by_template);
     drop(by_diagnostic);
+    // Lines with a rare number leave their template's group, one group per
+    // value: folded with the rest, the line shown would speak for them.
+    let odd = odd_numbers(
+        &views,
+        &first,
+        &owner,
+        by_template.into_values().filter_map(|slot| {
+            let group = &groups[slot as usize];
+            (!group.exact && group.count >= ODD_MIN_LINES && folds(group))
+                .then_some((slot, group.count))
+        }),
+    );
+    let odd_from = groups.len() as u32;
+    if !odd.is_empty() {
+        for &slot in odd.keys() {
+            groups[slot as usize].count = 0;
+        }
+        let mut slots: HashMap<(u32, usize), u32> = HashMap::default();
+        let mut numbers = Vec::new();
+        for i in 0..n {
+            let Some(rare) = odd.get(&owner[i]) else {
+                continue;
+            };
+            let origin = first[i] as usize;
+            let slot = if origin != i {
+                slot_of_first[origin]
+            } else {
+                clean::numbers_into(&views[i], &mut key, &mut numbers);
+                let found = rare.iter().position(|(place, value)| {
+                    numbers[*place].is_some_and(|(start, end)| {
+                        views[i][start as usize..end as usize] == **value
+                    })
+                });
+                let next = groups.len() as u32;
+                found.map_or(owner[i], |at| *slots.entry((owner[i], at)).or_insert(next))
+            };
+            slot_of_first[i] = slot;
+            join(
+                &mut groups,
+                &first,
+                slot,
+                i,
+                context.get(i),
+                nearby.get(i),
+                rewritten.binary_search(&(i as u32)).is_ok(),
+            );
+            owner[i] = slot;
+        }
+    }
+    let odd_slots = odd_from..groups.len() as u32;
     // A nontrivial line is shown in place unless it folds into an earlier
     // occurrence. A trivial line next to one (ignoring other trivial lines)
     // is glued: it stays where it is. One between lines shown elsewhere has
@@ -1287,6 +1468,7 @@ fn text_units<'a>(
             let rewritten = (i..=j).any(overwritten);
             (i, j, j + 1 - i, true, nearby.any(i..=j), rewritten)
         };
+        let odd = odd_slots.contains(&(slot as u32)) && !reading && !kind.install;
         let priority = if first_line == 0 || last + 1 == n {
             4
         } else if results.get(i) {
@@ -1330,6 +1512,9 @@ fn text_units<'a>(
         } else if group.count == 1 && mostly_folded && !trivial.get(i) {
             // The rare line among folded noise is what the reader is after.
             2
+        } else if odd {
+            // So is the rare number among similar lines.
+            2
         } else if context.get(first_line) || FRAME.is_match(&views[i]) {
             // A failure's own detail outranks the head and tail padding, which
             // would otherwise fill the budget and leave only its first line.
@@ -1358,6 +1543,7 @@ fn text_units<'a>(
         };
         let mut unit = Unit::text(record, label, view, raw, priority, limit, bare);
         unit.rewritten = rewritten;
+        unit.anchored = odd;
         if let Some(section) = generated.get(&i) {
             let source = if bare {
                 String::new()
