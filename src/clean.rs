@@ -26,7 +26,7 @@ pub(crate) fn line_view(line: &str) -> Cow<'_, str> {
     if memchr::memchr2(0x1b, b'\r', body.as_bytes()).is_none() {
         return Cow::Borrowed(body);
     }
-    let stripped = strip_escapes(body);
+    let stripped = without_escapes(body);
     // A progress bar rewrites the line with `\r`; the last non-empty segment is
     // the final state. Skipping empties keeps a trailing `\r` from blanking it.
     let last = stripped
@@ -38,7 +38,7 @@ pub(crate) fn line_view(line: &str) -> Cow<'_, str> {
 
 /// Remove ANSI CSI, OSC and two-byte escape sequences. Only ASCII bytes are
 /// dropped, so the remainder is still the original UTF-8.
-fn strip_escapes(text: &str) -> String {
+pub(crate) fn without_escapes(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

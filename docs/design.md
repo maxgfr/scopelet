@@ -425,7 +425,9 @@ written, so the view is rendered once per refill pass.
 line: terminal control sequences (CSI, OSC and two-byte escapes) are removed
 and only the last carriage-return segment of a rewritten line is kept. The copy
 never changes the number of lines, so labels stay absolute and `expand --find`
-still searches the original bytes. A single line larger than the budget is cut
+still searches the original bytes, and each line without its control sequences
+too: text copied from a view is found, and the source line comes back as it was.
+A single line larger than the budget is cut
 on a character boundary behind `text_truncated bytes=N`, where N is the
 original line length without its terminator, so a giant line does not force
 the whole stream through unchanged. JSON records are never split; when no
