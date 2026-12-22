@@ -1848,6 +1848,32 @@ fn failures_of_each_runner_are_named_below_the_header() {
     }
 }
 
+/// What a test prints is not jest's own `PASS file` line: it once named the
+/// scope of the failures below, which were then counted twice.
+#[test]
+fn a_console_line_does_not_name_the_test_file_of_a_jest_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure = "  ● cart › applies the discount\n\n    expect(received).toBe(expected)\n\n      at Object.toBe (src/cart.test.ts:17:22)\n\n";
+    let passing: String = (0..300)
+        .map(|i| format!("PASS src/{}.test.ts (5.1 s)\n", letters(i)))
+        .collect();
+    for printed in [
+        "      PASS health check",
+        "PASS health check",
+        "FAIL to connect",
+    ] {
+        // Past twenty files jest prints every failure again.
+        let raw = format!(
+            "{passing}FAIL src/cart.test.ts\n  ● Console\n\n    console.log\n{printed}\n\n      at log (src/cart.ts:3:9)\n\n{failure}Summary of all failing tests\nFAIL src/cart.test.ts\n{failure}Tests: 1 failed, 300 passed\n"
+        );
+        let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+        assert!(
+            text.contains("\nfailed=1: cart › applies the discount (src/cart.test.ts:17)\n"),
+            "{printed:?}: {text}"
+        );
+    }
+}
+
 /// Every crate has a `tests::it_works`, every jest file that cannot be parsed
 /// reports the same title: failures of one name in two binaries, files or
 /// packages are two failures. The line said `failed=1` above a summary

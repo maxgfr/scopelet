@@ -2827,9 +2827,11 @@ static PYTEST_LOCATION: LazyLock<regex::Regex> =
 static JEST_TITLE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\s*● (.+)$").unwrap());
 /// The test file whose failures follow, as jest names it: its path, behind
-/// a project's name and before its duration when it has them.
+/// a project's name and before its duration when it has them. It starts the
+/// line and ends in a file name: what a test prints is indented, or free text.
 static JEST_FILE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^\s*(?:FAIL|PASS)\s+(\S.*?)(?:\s+\([^()]*\))?\s*$").unwrap()
+    regex::Regex::new(r"^ ?(?:FAIL|PASS)\s+(\S.*?\.[A-Za-z][A-Za-z0-9]*)(?:\s+\([^()]*\))?\s*$")
+        .unwrap()
 });
 /// A failed test, or a file that could not run (`FAIL a.test.ts [ a.test.ts ]`),
 /// behind its project's name when it has one (`|web|`).
