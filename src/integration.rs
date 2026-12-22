@@ -66,7 +66,11 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     );
     let parent = path.parent().context("path needs parent")?;
     private_dir(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    // Named so that a cleanup can tell one that was left behind.
+    let mut temp = tempfile::Builder::new()
+        .prefix(crate::store::TEMP_PREFIX)
+        .rand_bytes(12)
+        .tempfile_in(parent)?;
     temp.write_all(bytes)?;
     if let Ok(meta) = fs::metadata(path) {
         temp.as_file().set_permissions(meta.permissions())?;
@@ -741,45 +745,59 @@ pub fn clean_automatically(cache: Option<PathBuf>) {
     }
 }
 
-/// Remove per-session context markers older than `older_days`; how many.
+/// Remove per-session context markers older than `older_days`, and the changes
+/// no hook has taken in since; how many markers.
 pub fn clean_sessions(older_days: u64) -> Result<usize> {
     let folder = root()?.join("sessions");
     let age = std::time::Duration::from_secs(older_days.saturating_mul(86400));
+    let removed = clean_folder(&folder, age, crate::session::is_state)?;
+    clean_folder(
+        &folder.join(crate::session::PENDING),
+        age,
+        crate::session::is_change,
+    )?;
+    Ok(removed)
+}
+
+/// More than any state or change takes.
+const STATE_BYTES: usize = 1 << 20;
+
+/// Remove the files of `folder` older than `age` that `ours` recognises by name
+/// and content, and count them, with the temporaries of killed writes. Any
+/// other file is someone else's.
+fn clean_folder(
+    folder: &Path,
+    age: std::time::Duration,
+    ours: fn(&str, &[u8]) -> bool,
+) -> Result<usize> {
     let now = std::time::SystemTime::now();
-    let mut removed = 0;
-    let entries = match fs::read_dir(&folder) {
+    let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
     };
+    let mut removed = 0;
     for entry in entries {
         let entry = entry?;
+        // Another hook may have taken it in, or removed it, meanwhile.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
         let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
-        let metadata = entry.metadata()?;
-        if ours
-            && metadata.is_file()
-            && now.duration_since(metadata.modified()?).unwrap_or_default() >= age
+        let Some(name) = name.to_str().filter(|_| metadata.is_file()) else {
+            continue;
+        };
+        if crate::store::reap_temporary(&entry, name, now, age).is_ok_and(|bytes| bytes.is_some())
+            || now.duration_since(metadata.modified()?).unwrap_or_default() < age
+            || !crate::store::read_bounded(&entry.path(), STATE_BYTES)
+                .is_ok_and(|bytes| ours(name, &bytes))
         {
-            fs::remove_file(entry.path())?;
-            removed += 1;
+            continue;
         }
-    }
-    // Changes no hook has taken in since: their context is as old.
-    for entry in fs::read_dir(folder.join(crate::session::PENDING))
-        .into_iter()
-        .flatten()
-    {
-        // One that is gone was taken in meanwhile.
-        let aged = entry.and_then(|entry| {
-            let metadata = entry.metadata()?;
-            let since = now.duration_since(metadata.modified()?).unwrap_or_default();
-            Ok((metadata.is_file() && since >= age).then(|| entry.path()))
-        });
-        if let Ok(Some(path)) = aged {
-            let _ = fs::remove_file(path);
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(removed)

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -160,9 +160,36 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 /// Cache items are named by their content hash, in the lowercase hex
-/// `digest` writes; anything else is not ours to read or remove.
+/// `digest` writes; anything else is not ours to read or remove. Nor is a file
+/// of that name removed before its content is recognised (`is_item`).
 pub(crate) fn content_hash_name(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// How every artifact begins, whatever its schema: Scopelet serializes the
+/// version first. A damaged one is still told by it.
+const ARTIFACT_HEAD: &[u8] = b"{\"schema_version\":";
+
+/// Whether the file at `path`, named as an item is, holds one: the bytes its
+/// name is the hash of, or those `head` begins with.
+fn is_item(path: &Path, name: &str, head: Option<&[u8]>) -> bool {
+    let read = || -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        if file.metadata()?.len() > MAX_STORE_FILE as u64 {
+            return Ok(false);
+        }
+        if let Some(head) = head {
+            let mut start = vec![0; head.len()];
+            if file.read_exact(&mut start).is_ok() && start == head {
+                return Ok(true);
+            }
+            file.seek(std::io::SeekFrom::Start(0))?;
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()) == name)
+    };
+    read().unwrap_or(false)
 }
 
 /// Discard an aged leftover from a write that was killed before it persisted;
@@ -280,6 +307,18 @@ pub struct LastRun {
     /// Milliseconds since the Unix epoch; 0 when unknown.
     #[serde(default)]
     pub at: u64,
+}
+
+/// The name of a record of `last-runs`: a short context key, as `session::short`
+/// gives it, or `NO_SESSION`.
+fn run_name(name: &str) -> bool {
+    name == NO_SESSION
+        || name.len() == crate::session::PREFIX
+            && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_run(path: &Path) -> Option<LastRun> {
+    serde_json::from_slice(&read_bounded(path, 4096).ok()?).ok()
 }
 
 /// Which conversation the view `last` names belongs to.
@@ -625,11 +664,8 @@ impl Store {
     /// it is known and has one, else the latest of the cache.
     pub fn last(&self) -> Result<Last> {
         let folder = self.root.join(LAST_RUNS);
-        let read = |path: PathBuf| -> Option<LastRun> {
-            serde_json::from_slice(&read_bounded(&path, 4096).ok()?).ok()
-        };
         let keys = crate::session::current();
-        let own = keys.iter().filter_map(|key| read(folder.join(key)));
+        let own = keys.iter().filter_map(|key| read_run(&folder.join(key)));
         let (run, whose) = if let Some(run) = own.max_by_key(|run| run.at) {
             (run, Whose::Session)
         } else {
@@ -639,7 +675,7 @@ impl Store {
                 .into_iter()
                 .flatten()
                 .flatten()
-                .filter_map(|entry| read(entry.path()))
+                .filter_map(|entry| read_run(&entry.path()))
                 .filter(|run| run.artifact == artifact)
                 .max_by_key(|run| run.at)
                 .unwrap_or(LastRun {
@@ -767,6 +803,11 @@ impl Store {
         if !last.is_file() || since < AUTO_EVERY {
             return None;
         }
+        // It is about to be overwritten: only if it is a report, or still empty.
+        let written = read_bounded(&stamp, 4096).ok()?;
+        if !written.is_empty() && serde_json::from_slice::<CleanReport>(&written).is_err() {
+            return None;
+        }
         // Marked first: parallel processes find it done.
         fs::File::options()
             .write(true)
@@ -795,18 +836,31 @@ impl Store {
         let now = SystemTime::now();
         let aged = |modified: SystemTime| now.duration_since(modified).unwrap_or_default() >= age;
         let mut report = CleanReport::default();
-        let remove = |path: &Path, bytes: u64, report: &mut CleanReport| -> Result<()> {
+        let remove = |path: &Path, bytes: u64, report: &mut CleanReport| -> Result<Removal> {
+            let folder = path.parent().and_then(Path::file_name);
+            let head = folder
+                .is_some_and(|f| f == "artifacts")
+                .then_some(ARTIFACT_HEAD);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if late() {
+                return Ok(Removal::Spared);
+            }
+            if !is_item(path, name, head) && path.exists() {
+                return Ok(Removal::Foreign);
+            }
             // Another process may have used it since it was listed, or have
             // removed it.
             match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.modified()? > now => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Ok(metadata) if metadata.modified()? > now => return Ok(Removal::Spared),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Removal::Gone);
+                }
                 _ => {}
             }
             fs::remove_file(path)?;
             report.removed_items += 1;
             report.removed_bytes += bytes;
-            Ok(())
+            Ok(Removal::Gone)
         };
         // Items that survive the age pass, for size eviction.
         let mut kept: Vec<Kept> = Vec::new();
@@ -825,7 +879,16 @@ impl Store {
                 continue;
             }
             if aged(metadata.modified()?) {
-                remove(&item.path(), metadata.len(), &mut report)?;
+                match remove(&item.path(), metadata.len(), &mut report)? {
+                    Removal::Gone => {}
+                    // It names no original of ours.
+                    Removal::Foreign => report.kept_bytes += metadata.len(),
+                    // In use again: so are the originals it names.
+                    Removal::Spared => {
+                        originals_known = false;
+                        report.kept_bytes += metadata.len();
+                    }
+                }
                 continue;
             }
             let bytes = match read_bounded(&item.path(), MAX_STORE_FILE) {
@@ -837,8 +900,10 @@ impl Store {
                 }
             };
             if digest(&bytes) != name {
-                remove(&item.path(), metadata.len(), &mut report)?;
-                report.corrupt += 1;
+                match remove(&item.path(), metadata.len(), &mut report)? {
+                    Removal::Gone => report.corrupt += 1,
+                    _ => report.kept_bytes += metadata.len(),
+                }
                 continue;
             }
             match references_in(&bytes) {
@@ -868,7 +933,9 @@ impl Store {
             }
             let id = format!("blob:{name}");
             if originals_known && !referenced.contains_key(&id) && aged(metadata.modified()?) {
-                remove(&item.path(), metadata.len(), &mut report)?;
+                if remove(&item.path(), metadata.len(), &mut report)? != Removal::Gone {
+                    report.kept_bytes += metadata.len();
+                }
             } else if originals_known {
                 kept.push(Kept::new(&item, &metadata, Vec::new())?);
             } else {
@@ -892,11 +959,11 @@ impl Store {
         {
             let item = item?;
             let name = item.file_name();
-            let ours = name.to_str().is_some_and(|n| {
-                n == NO_SESSION
-                    || n.len() == crate::session::PREFIX && n.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if ours && item.file_type()?.is_file() && aged(item.metadata()?.modified()?) {
+            if name.to_str().is_some_and(run_name)
+                && item.file_type()?.is_file()
+                && aged(item.metadata()?.modified()?)
+                && read_run(&item.path()).is_some_and(|run| run.artifact.starts_with("artifact:"))
+            {
                 fs::remove_file(item.path())?;
             }
         }
@@ -936,7 +1003,9 @@ impl Store {
                     waiting.push(i);
                     continue;
                 }
-                remove(&kept[i].path, kept[i].bytes, &mut report)?;
+                if remove(&kept[i].path, kept[i].bytes, &mut report)? != Removal::Gone {
+                    continue;
+                }
                 evicted[i] = true;
                 total -= kept[i].bytes;
                 for blob in std::mem::take(&mut kept[i].blobs) {
@@ -949,8 +1018,8 @@ impl Store {
                     if total > limit
                         && !evicted[w]
                         && blob_id(&kept[w]).is_some_and(|id| referenced.get(&id) == Some(&0))
+                        && remove(&kept[w].path, kept[w].bytes, &mut report)? == Removal::Gone
                     {
-                        remove(&kept[w].path, kept[w].bytes, &mut report)?;
                         evicted[w] = true;
                         total -= kept[w].bytes;
                     }
@@ -962,8 +1031,18 @@ impl Store {
     }
 }
 
+/// What became of an item a cleanup went to remove.
+#[derive(PartialEq, Eq)]
+enum Removal {
+    Gone,
+    /// Not a file Scopelet can recognise as its own: it stays.
+    Foreign,
+    /// Used meanwhile, or the time is up.
+    Spared,
+}
+
 /// What `Store::clean_with` did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CleanReport {
     pub removed_items: usize,
     pub removed_bytes: u64,

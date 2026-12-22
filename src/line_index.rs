@@ -32,6 +32,27 @@ pub(crate) fn slice(text: &str, start: usize, end: usize) -> (String, usize) {
     }
 }
 
+/// An index as the versions that cached it wrote it, for the original it is
+/// named after.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    blob: String,
+    #[serde(rename = "offsets")]
+    _offsets: Vec<usize>,
+    #[serde(rename = "checksum")]
+    _checksum: String,
+}
+
+fn is_index(name: &str, path: &Path) -> bool {
+    // As much as those versions read of one.
+    crate::store::content_hash_name(name)
+        && crate::store::read_bounded(path, 2 << 20).is_ok_and(|bytes| {
+            serde_json::from_slice::<Index>(&bytes)
+                .is_ok_and(|index| index.blob.strip_prefix("blob:") == Some(name))
+        })
+}
+
 /// Remove the offset indexes of earlier versions, and aged temporaries of
 /// their writes; the items and bytes removed. Anything else in the directory
 /// is someone else's and stays.
@@ -50,7 +71,7 @@ pub(crate) fn clean(root: &Path, now: SystemTime, age: Duration) -> anyhow::Resu
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if crate::store::content_hash_name(name) {
+        if is_index(name, &entry.path()) {
             let size = entry.metadata()?.len();
             fs::remove_file(entry.path())?;
             items += 1;

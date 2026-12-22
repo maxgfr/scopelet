@@ -631,21 +631,24 @@ fn a_cache_is_cleaned_by_itself_once_a_day_and_keeps_what_recent_views_name() {
     let report: Value = serde_json::from_slice(&std::fs::read(&stamp).unwrap()).unwrap();
     assert_eq!(report["removed_items"], 2, "{report}");
 
-    // Over the size limit, what was not used for a week goes, no more.
-    let large = |name: char, days: u64| {
-        let path = store.root.join("blobs").join(name.to_string().repeat(64));
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(3 << 30).unwrap();
-        drop(file);
-        age(&path, days);
-        path
-    };
-    let (unused, used) = (large('b', 8), large('c', 6));
+    // Over the size limit, what was not used for a week goes, no more. The
+    // large file has the name of an item and no item is that large: it counts,
+    // and stays however old it is.
+    let large = store.root.join("blobs").join("b".repeat(64));
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(3 << 30).unwrap();
+    drop(file);
+    age(&large, 8);
+    let unused = store.put("blob", b"unused for a week\n").unwrap();
+    let used = store.put("blob", b"used this week\n").unwrap();
+    age(&item(&store, &unused), 8);
+    age(&item(&store, &used), 6);
     age(&stamp, 2);
     compress("");
-    assert!(!unused.exists() && used.exists());
+    assert!(store.get(&unused).is_err() && store.get(&used).is_ok());
     assert!(store.get(&shared).is_err(), "its artifact was evicted too");
-    std::fs::remove_file(used).unwrap();
+    assert!(large.exists(), "nothing Scopelet wrote");
+    std::fs::remove_file(large).unwrap();
 }
 
 #[test]
@@ -662,8 +665,8 @@ fn clean_command_reports_and_purges_aged_session_markers() {
     // Changes left for a context go at the same age.
     std::fs::create_dir(sessions.join("pending")).unwrap();
     let (left, waiting) = (
-        sessions.join(format!("pending/{old}-1-1")),
-        sessions.join(format!("pending/{fresh}-2-1")),
+        sessions.join(format!("pending/{old}-{:020}-1", 1)),
+        sessions.join(format!("pending/{fresh}-{:020}-1", 2)),
     );
     for path in [&left, &waiting] {
         std::fs::write(path, br#"{"shown":["00112233445566ff"]}"#).unwrap();

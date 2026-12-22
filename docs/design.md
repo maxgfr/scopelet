@@ -92,9 +92,14 @@ original is removed in that pass because the originals it names are unknown.
 `--max-size` then evicts least recently modified items until the cache fits,
 never one modified within the last hour, and removes an original only once no
 surviving artifact names it. Cleanup also removes per-context hook states (`<config>/sessions/`)
-older than the age limit. Only content-hash-named files are
-cache items: cleanup leaves anything else in the directory alone, apart from its
-aged temporaries in the reserved `.scopelet-write-` namespace (12 alphanumeric
+older than the age limit. Every cleanup, the daily one included, removes only
+files it can recognise by name and content: an item whose name is the hash of
+its bytes (or, for a damaged artifact, which begins as every artifact does), a
+hook state or a waiting change that reads as one, a `last-runs` record, an index
+of an earlier version. A damaged original cannot be told from a user's file: it
+stays, and storing the same bytes again repairs it. `last-clean` is only written
+over a report. Cleanup leaves anything else in these directories alone, apart
+from its aged temporaries in the reserved `.scopelet-write-` namespace (12 alphanumeric
 suffix characters). Legacy `.tmp*` files are left alone because their owner
 cannot be established from the name. An item used after a cleanup listed it is
 kept. Run an explicit cleanup outside active operations: its age limit can be

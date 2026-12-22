@@ -2,7 +2,10 @@
 //! `<config>/sessions/`: the response mode last announced, the outputs already
 //! shown in that context and the relevance anchors of its prompts. A
 //! subagent is a context of its own. Nothing here reaches the event journal.
-use crate::{integration::Preference, store::digest};
+use crate::{
+    integration::Preference,
+    store::{content_hash_name, digest},
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -320,6 +323,23 @@ fn stored(key: &str) -> State {
         .unwrap_or_default()
 }
 
+/// Whether a file of the sessions directory is a state some version wrote: the
+/// name of a context, and a bare mode or an object with the two lists every
+/// state has.
+pub(crate) fn is_state(name: &str, bytes: &[u8]) -> bool {
+    content_hash_name(name)
+        && (serde_json::from_slice::<Preference>(bytes).is_ok()
+            || serde_json::from_slice::<serde_json::Value>(bytes)
+                .is_ok_and(|value| value["seen"].is_array() && value["anchors"].is_array())
+                && serde_json::from_slice::<State>(bytes).is_ok())
+}
+
+/// Whether a file of the pending directory is a change some hook left.
+pub(crate) fn is_change(name: &str, bytes: &[u8]) -> bool {
+    context_of(std::path::Path::new(name)).is_some()
+        && serde_json::from_slice::<Change>(bytes).is_ok()
+}
+
 fn save(key: &str, state: &State) -> Result<()> {
     crate::integration::write_atomic(&folder()?.join(key), &serde_json::to_vec(state)?)
 }
@@ -347,10 +367,14 @@ fn pending(key: Option<&str>) -> Vec<(PathBuf, Change)> {
         .collect()
 }
 
-/// The context a waiting change is for, by its file's name.
+/// The context a waiting change is for, by its file's name, which is exactly
+/// the one `leave` gives.
 fn context_of(path: &std::path::Path) -> Option<&str> {
-    let (key, _) = path.file_name()?.to_str()?.split_once('-')?;
-    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+    let mut parts = path.file_name()?.to_str()?.split('-');
+    let (key, time, pid) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let ours = content_hash_name(key) && time.len() == 20 && digits(time) && digits(pid);
+    (ours && parts.next().is_none()).then_some(key)
 }
 
 /// Leave a change for the hook that has the lock.
