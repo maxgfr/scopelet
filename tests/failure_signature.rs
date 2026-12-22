@@ -59,6 +59,27 @@ fn passing_runs_have_no_signature() {
     }
 }
 
+/// A run that passed is no failure to repeat, whatever its tests print: three
+/// of them once earned a note that the same failure had come three times. What
+/// failed outside of it still counts.
+#[test]
+fn a_passing_run_that_prints_errors_has_no_signature() {
+    let cargo = "running 1 test\ntest tests::a ... ok\n\nsuccesses:\n\n---- tests::a stdout ----\nerror: expected by the test\nTypeError: logged\n\n\nsuccesses:\n    tests::a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s\n";
+    let jest = "\u{25cf} Deprecation Warning:\n\n  Option \"testURL\" was replaced.\n\nPASS src/a.test.js\n  \u{25cf} Console\n\n    console.error\n\nTypeError: logged\n\nTest Suites: 1 passed, 1 total\nTests:       4 passed, 4 total\n";
+    let pytest = "============================= test session starts ==============================\nERROR app.db - connection pool closed\nTypeError: logged\n============================== 4 passed in 0.31s ===============================\n";
+    for output in [cargo, jest, pytest] {
+        assert_eq!(failure_signature(output), None, "{output}");
+        for (before, after) in [
+            ("error: could not compile `b`\n", ""),
+            ("", "a.ts(1,2): error TS2322: no\n"),
+        ] {
+            let mixed = format!("{before}{output}{after}");
+            let (_, label) = failure_signature(&mixed).unwrap_or_else(|| panic!("{mixed}"));
+            assert_eq!(label, format!("{before}{after}").trim(), "{mixed}");
+        }
+    }
+}
+
 /// Timings, counters, addresses and colors do not make a new failure; a
 /// different failing test or message does.
 #[test]

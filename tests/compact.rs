@@ -1982,6 +1982,146 @@ fn failures_that_share_a_name_are_counted_and_located_apart() {
     }
 }
 
+/// Runs in which nothing failed, printing what a failure looks like: the
+/// blocks `cargo test -- --show-output` prints for the tests that passed,
+/// jest's warnings and open handles, log lines a pytest test wrote, and what
+/// tests print themselves. Shapes captured from the runners.
+fn passing_runs_that_look_like_failures() -> Vec<(&'static str, String)> {
+    let case = |i: usize| format!("tests::{}", letters(i));
+    let cargo = format!(
+        "running 60 tests\n{}\nsuccesses:\n\n{}\nsuccesses:\n{}\ntest result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s\n",
+        (0..60)
+            .map(|i| format!("test {} ... ok\n", case(i)))
+            .collect::<String>(),
+        (0..60)
+            .map(|i| format!("---- {0} stdout ----\nthread '{0}' panicked at src/lib.rs:9:5:\nexpected\nTypeError: logged\n\n", case(i)))
+            .collect::<String>(),
+        (0..60).map(|i| format!("    {}\n", case(i))).collect::<String>(),
+    );
+    let files: String = (0..200)
+        .map(|i| format!("PASS src/{}.test.js\n", letters(i)))
+        .collect();
+    let totals = "Test Suites: 200 passed, 200 total\nTests:       964 passed, 964 total\nSnapshots:   0 total\nTime:        9.1 s\nRan all test suites.\n";
+    let jest = format!(
+        "\u{25cf} Deprecation Warning:\n\n  Option \"testURL\" was replaced by passing the URL via \"testEnvironmentOptions.url\".\n\n{files}  \u{25cf} Cannot log after tests are done. Did you forget to wait for something async in your test?\n\n{totals}\nJest has detected the following 1 open handle potentially keeping Jest from exiting:\n\n  \u{25cf}  TCPSERVERWRAP\n\n      at listen (src/server.js:4:3)\n"
+    );
+    let pytest = format!(
+        "============================= test session starts ==============================\ncollected 400 items\n\n{}\n------------------------------ live log teardown -------------------------------\n{}ERROR shutdown_hook\nERROR tests/test_a.py::test_logged - printed by a test\n\n============================= 400 passed in 3.21s ==============================\n",
+        (0..400)
+            .map(|i| format!("tests/test_{}.py::test_case PASSED\n", letters(i)))
+            .collect::<String>(),
+        (0..6)
+            .map(|i| format!("ERROR app.db - connection pool closed while {i} queries pending\n"))
+            .collect::<String>(),
+    );
+    let vitest = format!(
+        " RUN  v4.1.0 /work\n\n{} \u{2713} src/a.test.ts (30 tests) 4ms\nstdout | src/b.test.ts > adds\n FAIL  src/b.test.ts > adds\n\n Test Files  30 passed (30)\n      Tests  900 passed (900)\n   Start at  10:00:00\n",
+        passes(300)
+    );
+    let go = format!(
+        "=== RUN   TestPrinted\n--- FAIL: TestFake (0.00s)\n--- PASS: TestPrinted (0.00s)\n{}PASS\nok  \texample.com/ledger\t0.21s\n",
+        passes(300)
+    );
+    // Another program's bullets are no runner's.
+    let bullets = format!(
+        "{}\u{25cf} unit-tests.service - Unit tests\n   Loaded: loaded\nall objects built\n",
+        passes(300)
+    );
+    vec![
+        ("cargo", cargo),
+        ("jest", jest),
+        ("pytest", pytest),
+        ("vitest", vitest),
+        ("go", go),
+        ("bullets", bullets),
+    ]
+}
+
+/// `failed=N` above a run that passed sends its reader after a failure that
+/// does not exist: 60 of them for `cargo test -- --show-output`.
+#[test]
+fn a_passing_run_names_no_failure_whatever_it_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, raw) in passing_runs_that_look_like_failures() {
+        let text = test_view(dir.path(), &raw);
+        assert_eq!(action_line(&text), None, "{name}: {text}");
+        assert_eq!(compress::failure_signature(&raw), None, "{name}");
+        // Cut before its totals, a run gives no other evidence of a failure.
+        if name != "go" && name != "vitest" {
+            let cut = raw.rfind("passed").map_or(raw.len(), |i| {
+                raw[..i].rfind('\n').map_or(raw.len(), |i| i + 1)
+            });
+            let cut = raw[..cut]
+                .replace("ERROR tests/", "ERROR logged/")
+                .replace(".py::", " ");
+            let text = test_view(dir.path(), &cut);
+            assert_eq!(action_line(&text), None, "{name}, cut: {text}");
+        }
+    }
+}
+
+/// The same noise around a real failure: the runner's count is the one shown
+/// and the failure it names comes first.
+#[test]
+fn the_count_of_failures_is_the_one_the_runner_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = format!(
+        "running 202 tests\n{}test tests::closes ... FAILED\n\nsuccesses:\n\n---- tests::opens stdout ----\nopened\n\n\nsuccesses:\n    tests::opens\n\nfailures:\n\n---- tests::closes stdout ----\n\nthread 'tests::closes' panicked at src/lib.rs:57:9:\nledger out of balance\n\n\nfailures:\n    tests::closes\n\ntest result: FAILED. 201 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+        passes(200)
+    );
+    // `--nocapture` leaves no block: the runner still lists the name.
+    let bare = format!(
+        "running 201 tests\n{}thread 'tests::closes' panicked at src/lib.rs:57:9:\nledger out of balance\ntest tests::closes ... FAILED\n\nfailures:\n\nfailures:\n    tests::closes\n\ntest result: FAILED. 200 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+        passes(200)
+    );
+    let pytest = format!(
+        "{}ERROR app.db - connection pool closed\nERROR app.db - connection pool closed again\n=========================== short test summary info ============================\nFAILED tests/test_a.py::test_x - assert 1 == 2\nERROR tests/test_b.py::test_db - RuntimeError: no database\n==================== 1 failed, 600 passed, 1 error in 3.21s ====================\n",
+        passes(600)
+    );
+    let jest = format!(
+        "{}FAIL src/cart.test.js\n  \u{25cf} Console\n\n    console.log\n      \u{25cf} printed by the test\n\n  \u{25cf} cart \u{203a} totals\n\n      at Object.toBe (src/cart.test.js:17:22)\n\n  \u{25cf} Cannot log after tests are done.\n\nTest Suites: 1 failed, 1 total\nTests:       1 failed, 600 passed, 601 total\n",
+        passes(600)
+    );
+    let vitest = format!(
+        " RUN  v4.1.0 /work\n\n{} FAIL  src/b.test.ts > printed\n\n\u{23af}\u{23af}\u{23af} Failed Suites 1 \u{23af}\u{23af}\u{23af}\n\n FAIL  src/c.test.ts [ src/c.test.ts ]\nError: Cannot find module\n \u{276f} src/c.test.ts:1:1\n\n\u{23af}\u{23af}\u{23af} Failed Tests 1 \u{23af}\u{23af}\u{23af}\n\n FAIL  src/b.test.ts > adds\nAssertionError: no\n \u{276f} src/b.test.ts:7:3\n\n Test Files  2 failed | 30 passed (32)\n      Tests  1 failed | 900 passed (901)\n",
+        passes(600)
+    );
+    // Two packages: the one that passed printed a failure of its own.
+    let go = format!(
+        "{}--- FAIL: TestFake (0.00s)\nok  \texample.com/a\t0.1s\n--- FAIL: TestNew (0.00s)\n    new_test.go:9: boom\nFAIL\nFAIL\texample.com/b\t0.1s\n",
+        passes(600)
+    );
+    for (raw, expected) in [
+        (cargo, "failed=1: tests::closes (src/lib.rs:57)"),
+        (bare, "failed=1: tests::closes"),
+        (
+            pytest,
+            "failed=2: tests/test_a.py::test_x, tests/test_b.py::test_db",
+        ),
+        (jest, "failed=1: cart \u{203a} totals (src/cart.test.js:17)"),
+        (
+            vitest,
+            "failed=2: src/c.test.ts (src/c.test.ts:1), src/b.test.ts > adds (src/b.test.ts:7)",
+        ),
+        (go, "failed=1: TestNew (new_test.go:9)"),
+    ] {
+        let text = test_view(dir.path(), &raw);
+        assert_eq!(action_line(&text), Some(expected), "{text}");
+        assert!(compress::failure_signature(&raw).is_some(), "{raw}");
+    }
+    // A count larger than the names it comes with is not rounded down.
+    let cut = format!(
+        "{}FAILED tests/test_a.py::test_x - assert 1 == 2\n============ 7 failed, 600 passed in 3.21s ============\n",
+        passes(600)
+    );
+    let text = test_view(dir.path(), &cut);
+    assert_eq!(
+        action_line(&text),
+        Some("failed=7: tests/test_a.py::test_x, +6"),
+        "{text}"
+    );
+}
+
 /// Five failures are named and the rest counted; output no runner format
 /// matches gets no line rather than a guess, and only test views get one.
 #[test]

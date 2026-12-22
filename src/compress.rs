@@ -2825,16 +2825,29 @@ static CARGO_BLOCK: LazyLock<regex::Regex> =
 static CARGO_PANIC: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^thread '([^']+)'(?: \(\d+\))? panicked at (\S+?):(\d+):\d+:?$").unwrap()
 });
+/// A binary's verdict and how many of its tests failed.
+static CARGO_COUNT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^test result: (ok|FAILED)\. [0-9]+ passed; ([0-9]+) failed").unwrap()
+});
+static CARGO_RUNNING: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^running [0-9]+ tests?$").unwrap());
 static PYTEST_SUMMARY: LazyLock<regex::Regex> = LazyLock::new(|| {
     // A parameter may hold spaces: `test_x[foo bar]`.
     regex::Regex::new(r"^(?:FAILED|ERROR) (\S+?::[^\s\[]+\[.*?\]|\S+)(?: - .*)?$").unwrap()
+});
+/// pytest's last line, `== 1 failed, 4 passed in 0.31s ==`, bare with `-q`.
+static PYTEST_TOTALS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"^(?:=+ )?([0-9]+ [a-z]+(?: [a-z]+)*(?:, [0-9]+ [a-z]+(?: [a-z]+)*)*|no tests ran) in [0-9.]+s\b",
+    )
+    .unwrap()
 });
 static PYTEST_SECTION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^_{3,} (.+?) _{3,}$").unwrap());
 static PYTEST_LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(\S+\.py):(\d+): ").unwrap());
 static JEST_TITLE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^\s*● (.+)$").unwrap());
+    LazyLock::new(|| regex::Regex::new(r"^(?:  )?● (.+)$").unwrap());
 /// The test file whose failures follow, as jest names it: its path, behind
 /// a project's name and before its duration when it has them. It starts the
 /// line and ends in a file name: what a test prints is indented, or free text.
@@ -2846,6 +2859,12 @@ static JEST_FILE: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// behind its project's name when it has one (`|web|`).
 static VITEST_TITLE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^\s*FAIL\s+((?:\|[^|]+\|\s+)?\S+)(?: > (.+)|\s+\[ \S+ \]\s*)$").unwrap()
+});
+/// The rule above vitest's failures: `⎯⎯⎯ Failed Tests 2 ⎯⎯⎯`.
+static VITEST_RULE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^⎯+ Failed (Tests|Suites) ([0-9]+) ⎯+$").unwrap());
+static VITEST_TOTALS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\s+(Test Files|Tests)  (no tests|[0-9]+ .*\([0-9]+\))\s*$").unwrap()
 });
 static JS_LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?:\(|at |❯ )([^()\s]+?):(\d+):\d+\)?\s*$").unwrap());
@@ -2866,47 +2885,196 @@ struct Failure {
     location: Option<String>,
 }
 
-/// Failures of cargo test (`---- name stdout ----` with its panic location),
-/// pytest (`FAILED`/`ERROR` summary lines with the deepest location of their
-/// section), jest and vitest (`●` or `FAIL file > name` titles with their
-/// first frame outside `node_modules`) and go test (`--- FAIL:`, or a test
-/// that panicked, with its log or frame location). Empty when the output
-/// matches none of them: nothing is guessed.
+/// Failures by what tells two of one name apart (the test binary, file or
+/// package that has them), and their name.
+type Named = Vec<(String, Failure)>;
+
+/// What the test runners of an output report as failed.
+#[derive(Default)]
+struct Report {
+    /// The failures the output names, in order of first appearance.
+    named: Vec<Failure>,
+    /// How many tests failed: each runner's own count where it printed one,
+    /// the failures it names where it did not.
+    failed: usize,
+    /// Lines of the runs whose runner counted no failure: whatever they
+    /// print, nothing failed there.
+    passed: Vec<std::ops::Range<usize>>,
+    seen: HashSet<(String, String)>,
+}
+
+impl Report {
+    /// End one runner's run: the failures its lines name and how many it
+    /// counted. Its count wins over the names: a name it does not count was
+    /// printed by something else, one it counts and never names is still a
+    /// failure.
+    fn close(&mut self, named: Named, counted: Option<usize>, lines: std::ops::Range<usize>) {
+        if counted == Some(0) {
+            self.passed.push(lines);
+            return;
+        }
+        // One failure reported twice, by a summary or a second run, is one.
+        let total = named.len();
+        let mut found: Vec<Failure> = Vec::new();
+        for (scope, failure) in named {
+            if self.seen.insert((scope, failure.name.clone())) {
+                found.push(failure);
+            }
+        }
+        let again = total - found.len();
+        let count = counted.map_or(found.len(), |n| n.saturating_sub(again));
+        found.truncate(count);
+        self.failed += count;
+        self.named.append(&mut found);
+    }
+}
+
+/// Failures of cargo test, pytest, jest, vitest and go test. Empty when the
+/// output matches none of them: nothing is guessed.
+///
+/// A runner prints a passing test's output, a log line or a warning in the
+/// shapes it reports failures in (`---- name stdout ----`, `ERROR x`, `●`), so
+/// a name counts on evidence that it failed: where it stands, and what the
+/// runner's own totals say of the run.
 ///
 /// Two failures of one name are two failures when they come from different
 /// test binaries, files or packages (every crate has a `tests::it_works`):
 /// a count that merges them says fewer tests fail than do.
-fn failures(text: &str) -> Vec<Failure> {
+fn failures(text: &str) -> Report {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
-    let mut found: Vec<Failure> = Vec::new();
-    // Each name once in its scope, in order of first appearance: a run of
-    // thousands of failures is not compared against every failure before it.
-    let mut named: HashSet<(String, String)> = HashSet::default();
-    let mut add = |scope: &str, name: &str, location: Option<String>| {
-        if named.insert((scope.to_owned(), name.to_owned())) {
-            found.push(Failure {
-                name: name.to_owned(),
-                location,
-            });
-        }
+    let mut report = Report::default();
+    cargo_failures(&lines, &mut report);
+    pytest_failures(&lines, &mut report);
+    jest_failures(&lines, &mut report);
+    vitest_failures(&lines, &mut report);
+    go_failures(&lines, &mut report);
+    report
+}
+
+/// The number in front of `word` in a runner's totals (`2 failed, 3 passed`).
+fn counted(totals: &str, word: &str) -> usize {
+    let words: Vec<&str> = totals
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let of = |pair: &[&str]| pair[1] == word || pair[1].strip_suffix('s') == Some(word);
+    words
+        .windows(2)
+        .filter(|pair| of(pair))
+        .filter_map(|pair| pair[0].parse::<usize>().ok())
+        .sum()
+}
+
+/// cargo test: `---- name stdout ----` with its panic location. Each binary
+/// ends with its `test result:`, right after its own list of what failed.
+/// With `--show-output` the tests that passed have such blocks as well, under
+/// `successes:`.
+fn cargo_failures(lines: &[&str], report: &mut Report) {
+    #[derive(Default)]
+    struct Binary<'t> {
+        start: Option<usize>,
+        /// Each block's name, line and section: whether it is the failures'.
+        blocks: Vec<(&'t str, usize, Option<bool>)>,
+        section: Option<bool>,
+        /// Tests whose own line says `FAILED`.
+        flagged: HashSet<&'t str>,
+    }
+    let location = |name: &str, block: usize| {
+        lines[block + 1..]
+            .iter()
+            .take_while(|l| !CARGO_BLOCK.is_match(l))
+            .find_map(|l| CARGO_PANIC.captures(l))
+            .filter(|p| &p[1] == name)
+            .map(|p| format!("{}:{}", &p[2], &p[3]))
     };
-    // cargo test: each binary ends with its `test result:`.
-    let mut binary = 0usize;
+    let mut ended = 0usize;
+    let mut close = |binary: Binary<'_>, failed: Option<usize>, end: usize| {
+        let scope = format!("cargo {ended}");
+        ended += 1;
+        let start = binary.start.unwrap_or(end);
+        // The names between the last `failures:` and the result.
+        let mut listed: Vec<&str> = Vec::new();
+        if failed.is_some_and(|n| n > 0) {
+            let names = lines[..end].iter().rev().skip_while(|l| l.is_empty());
+            listed.extend(names.map_while(|l| l.strip_prefix("    ")));
+            listed.reverse();
+            let above = end
+                - lines[..end]
+                    .iter()
+                    .rev()
+                    .take_while(|l| l.is_empty())
+                    .count();
+            let header = above.checked_sub(listed.len() + 1);
+            if header.is_none_or(|at| lines[at] != "failures:") {
+                listed.clear();
+            }
+        }
+        let named: Named = if listed.is_empty() {
+            let blocks = binary.blocks.iter().filter_map(|&(name, at, section)| {
+                let location = location(name, at);
+                let failed = section.unwrap_or_else(|| {
+                    // The header above it was cut off.
+                    location.is_some()
+                        || binary.flagged.contains(name)
+                        || failed.is_some_and(|n| n > 0)
+                });
+                failed.then(|| (name.to_owned(), location))
+            });
+            blocks
+                .map(|(name, location)| (scope.clone(), Failure { name, location }))
+                .collect()
+        } else {
+            let mut at: HashMap<&str, usize> = HashMap::default();
+            for &(name, line, section) in &binary.blocks {
+                if section != Some(false) {
+                    at.entry(name).or_insert(line);
+                }
+            }
+            let failure = |name: &str| Failure {
+                name: name.to_owned(),
+                location: at.get(name).and_then(|&block| location(name, block)),
+            };
+            listed
+                .into_iter()
+                .map(|name| (scope.clone(), failure(name)))
+                .collect()
+        };
+        report.close(named, failed, start..end + 1);
+    };
+    let mut binary = Binary::default();
     for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("test result: ") {
-            binary += 1;
+        if let Some(result) = CARGO_COUNT.captures(line) {
+            let failed = result[2].parse().unwrap_or(usize::MAX);
+            let failed = (&result[1] == "ok" || failed > 0).then_some(failed);
+            close(std::mem::take(&mut binary), failed, i);
         } else if let Some(block) = CARGO_BLOCK.captures(line) {
-            let name = &block[1];
-            let location = lines[i + 1..]
-                .iter()
-                .take_while(|l| !CARGO_BLOCK.is_match(l))
-                .find_map(|l| CARGO_PANIC.captures(l))
-                .filter(|p| &p[1] == name)
-                .map(|p| format!("{}:{}", &p[2], &p[3]));
-            add(&format!("cargo {binary}"), name, location);
+            let name = block.get(1).unwrap().as_str();
+            binary.blocks.push((name, i, binary.section));
+        } else if CARGO_RUNNING.is_match(line) {
+            // A binary that crashed has no result of its own.
+            if binary.start.is_some() || !binary.blocks.is_empty() {
+                close(std::mem::take(&mut binary), None, i - 1);
+            }
+            binary.start = Some(i);
+        } else if *line == "successes:" || *line == "failures:" {
+            binary.section = Some(*line == "failures:");
+        } else if let Some(name) = line
+            .strip_prefix("test ")
+            .and_then(|l| l.strip_suffix(" ... FAILED"))
+        {
+            binary.flagged.insert(name);
         }
     }
-    // pytest
+    if !binary.blocks.is_empty() {
+        close(binary, None, lines.len() - 1);
+    }
+}
+
+/// pytest: the `FAILED`/`ERROR` lines of its summary, with the deepest
+/// location of their section. A log line a test wrote (`ERROR app.db - ...`)
+/// starts the same way: only the lines below `short test summary info` are
+/// the summary, or, where that was cut off, those that name a test or a file.
+fn pytest_failures(lines: &[&str], report: &mut Report) {
     let sections: Vec<(usize, &str)> = lines
         .iter()
         .enumerate()
@@ -2955,11 +3123,7 @@ fn failures(text: &str) -> Vec<Failure> {
         (last, through)
     };
     let located: std::cell::LazyCell<Located<'_>, _> = std::cell::LazyCell::new(read_sections);
-    for line in &lines {
-        let Some(summary) = PYTEST_SUMMARY.captures(line) else {
-            continue;
-        };
-        let id = summary.get(1).unwrap().as_str();
+    let failure = |id: &str| {
         // A parameter is part of the test's name, whatever it holds.
         let named = id.find('[').unwrap_or(id.len());
         let test = id[..named].rfind("::").map_or(id, |i| &id[i + 2..]);
@@ -2975,35 +3139,199 @@ fn failures(text: &str) -> Vec<Failure> {
         }
         .and_then(|k| located.0[k])
         .map(|(file, line)| format!("{file}:{line}"));
-        add("pytest", id, location);
-    }
-    // jest and vitest
-    let js_location = |from: usize| {
-        lines[from..]
-            .iter()
-            .take_while(|l| !JEST_TITLE.is_match(l) && !VITEST_TITLE.is_match(l))
-            .filter(|l| !l.contains("node_modules"))
-            .find_map(|l| JS_LOCATION.captures(l))
-            .map(|c| format!("{}:{}", &c[1], &c[2]))
+        let name = id.to_owned();
+        ("pytest".to_owned(), Failure { name, location })
     };
-    let mut file = "";
+    let mut close = |ids: Vec<&str>, failed: Option<usize>, run: std::ops::Range<usize>| {
+        if failed == Some(0) {
+            return report.close(Named::new(), failed, run);
+        }
+        report.close(ids.into_iter().map(failure).collect(), failed, run);
+    };
+    let mut start = None;
+    let mut summary = false;
+    let mut ids: Vec<&str> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(entry) = PYTEST_SUMMARY.captures(line) {
+            let id = entry.get(1).unwrap().as_str();
+            let named = &id[..id.find('[').unwrap_or(id.len())];
+            if summary || named.contains("::") || named.ends_with(".py") {
+                ids.push(id);
+            }
+        } else if line.starts_with('=') && line.contains(" test session starts ") {
+            start = Some(i);
+        } else if line.starts_with('=') && line.contains(" short test summary info ") {
+            summary = true;
+            ids.clear();
+        } else if let Some(totals) = PYTEST_TOTALS.captures(line) {
+            let failed = counted(&totals[1], "failed") + counted(&totals[1], "error");
+            let run = start.take().unwrap_or(i)..i + 1;
+            close(std::mem::take(&mut ids), Some(failed), run);
+            summary = false;
+        }
+    }
+    if !ids.is_empty() {
+        close(ids, None, 0..0);
+    }
+}
+
+/// The first frame of a JavaScript failure outside `node_modules`, below its
+/// title and above the next one.
+fn js_location(lines: &[&str], from: usize) -> Option<String> {
+    lines[from..]
+        .iter()
+        .take_while(|l| !JEST_TITLE.is_match(l) && !VITEST_TITLE.is_match(l))
+        .filter(|l| !l.contains("node_modules"))
+        .find_map(|l| JS_LOCATION.captures(l))
+        .map(|c| format!("{}:{}", &c[1], &c[2]))
+}
+
+/// jest: the `●` titles below a file it marks `FAIL`. Its warnings (a
+/// deprecated option, an open handle) and a test's console have such titles
+/// too, and so does the output of other programs (`systemctl status`).
+fn jest_failures(lines: &[&str], report: &mut Report) {
+    /// The title of a file that could not run: it is counted as a suite only.
+    const SUITE: &str = "Test suite failed to run";
+    #[derive(Default)]
+    struct Run<'t> {
+        start: Option<usize>,
+        /// File, title, its line and whether the file is marked `FAIL`.
+        titles: Vec<(&'t str, &'t str, usize, bool)>,
+        tests: Option<usize>,
+        suites: Option<usize>,
+    }
+    let mut close = |run: Run<'_>, end: usize| {
+        let printed = run.tests.is_some() || run.suites.is_some();
+        let failed = run.tests.unwrap_or(0).max(run.suites.unwrap_or(0));
+        let marked = run.titles.iter().any(|t| t.3);
+        // Without the `FAIL` line, cut off, the totals or the title says it.
+        let evidence = |(_, title, _, under): &(&str, &str, usize, bool)| {
+            *under || (!marked && failed > 0) || title.starts_with("Validation Error")
+        };
+        let titles: Vec<_> = run.titles.into_iter().filter(evidence).collect();
+        let broken: HashSet<&str> = titles
+            .iter()
+            .filter(|t| t.1 == SUITE)
+            .map(|t| t.0)
+            .collect();
+        // Past twenty files each failure is printed twice.
+        let mut once: HashSet<(&str, &str)> = HashSet::default();
+        let named: Named = titles
+            .iter()
+            .filter(|t| once.insert((t.0, t.1)))
+            .map(|&(file, title, at, _)| {
+                let location = js_location(lines, at + 1);
+                let name = title.to_owned();
+                (format!("jest {file}"), Failure { name, location })
+            })
+            .collect();
+        let counted = match run.tests.map(|tests| tests + broken.len()) {
+            _ if printed && failed == 0 => Some(0),
+            // A suite can fail for another reason than its tests.
+            tests => tests.filter(|&n| n > 0),
+        };
+        report.close(named, counted, run.start.unwrap_or(end)..end + 1);
+    };
+    let mut run = Run::default();
+    // The run ends with its totals: what follows is another command's.
+    let mut end = 0;
+    let (mut file, mut failing) = ("", false);
     for (i, line) in lines.iter().enumerate() {
         if let Some(title) = JEST_TITLE.captures(line) {
-            let name = title[1].trim();
-            if name != "Console" {
-                add(&format!("jest {file}"), name, js_location(i + 1));
+            let title = title.get(1).unwrap().as_str().trim();
+            if title != "Console" && !title.ends_with("Warning:") && run.tests.is_none() {
+                run.titles.push((file, title, i, failing));
             }
-        } else if let Some(title) = VITEST_TITLE.captures(line) {
+        } else if VITEST_TITLE.is_match(line) {
+            // Never a file, though its test may be named like one.
+        } else if let Some(named) = JEST_FILE.captures(line) {
+            if run.tests.is_some() {
+                close(std::mem::take(&mut run), end);
+            }
+            run.start.get_or_insert(i);
+            file = named.get(1).unwrap().as_str();
+            failing = line.trim_start().starts_with("FAIL");
+        } else if let Some(totals) = line.strip_prefix("Test Suites:") {
+            run.suites = Some(counted(totals, "failed"));
+        } else if let Some(totals) = line.strip_prefix("Tests:")
+            && totals.contains(|c: char| c.is_ascii_digit())
+        {
+            // What follows its totals (open handles) is no failure.
+            run.tests = Some(counted(totals, "failed"));
+            end = i;
+        }
+    }
+    if run.start.is_some() || !run.titles.is_empty() {
+        let end = if run.tests.is_some() {
+            end
+        } else {
+            lines.len() - 1
+        };
+        close(run, end);
+    }
+}
+
+/// vitest: `FAIL file > name` titles, or `FAIL file [ file ]` for one that
+/// could not run, below its `Failed Tests`/`Failed Suites` rule when it is in
+/// the output: a test can print such a line as well.
+fn vitest_failures(lines: &[&str], report: &mut Report) {
+    #[derive(Default)]
+    struct Run {
+        start: Option<usize>,
+        named: Named,
+        ruled: bool,
+        files: Option<usize>,
+        /// Files that could not run: no test counts them.
+        suites: usize,
+    }
+    let mut close = |run: Run, tests: Option<usize>, end: usize| {
+        let printed = run.files.is_some() || tests.is_some();
+        let failed = tests.unwrap_or(0) + run.suites;
+        let counted = if !printed {
+            None
+        } else if failed.max(run.files.unwrap_or(0)) == 0 {
+            Some(0)
+        } else {
+            (failed > 0).then_some(failed)
+        };
+        report.close(run.named, counted, run.start.unwrap_or(end)..end + 1);
+    };
+    let mut run = Run::default();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(title) = VITEST_TITLE.captures(line) {
             let name = match title.get(2) {
                 Some(test) => format!("{} > {}", &title[1], test.as_str().trim()),
                 None => title[1].to_owned(),
             };
-            add("vitest", &name, js_location(i + 1));
-        } else if let Some(named) = JEST_FILE.captures(line) {
-            file = named.get(1).unwrap().as_str();
+            let location = js_location(lines, i + 1);
+            run.named
+                .push(("vitest".to_owned(), Failure { name, location }));
+        } else if let Some(rule) = VITEST_RULE.captures(line) {
+            if !std::mem::replace(&mut run.ruled, true) {
+                run.named.clear();
+            }
+            if &rule[1] == "Suites" {
+                run.suites = rule[2].parse().unwrap_or(0);
+            }
+        } else if let Some(totals) = VITEST_TOTALS.captures(line) {
+            let failed = counted(&totals[2], "failed");
+            if &totals[1] == "Test Files" {
+                run.files = Some(failed);
+            } else {
+                close(std::mem::take(&mut run), Some(failed), i);
+            }
+        } else if line.starts_with(" RUN  v") {
+            run.start = Some(i);
         }
     }
-    // go test
+    if !run.named.is_empty() {
+        close(run, None, lines.len() - 1);
+    }
+}
+
+/// go test: `--- FAIL:`, or a test that panicked, with its log or frame
+/// location. A package's `ok` line says that none of its tests failed.
+fn go_failures(lines: &[&str], report: &mut Report) {
     // Where a Go test failed: its log line (`file_test.go:N:`) or, after a
     // panic, the deepest frame outside the Go toolchain (the crash site).
     let located = |l: &str| {
@@ -3040,32 +3368,38 @@ fn failures(text: &str) -> Vec<Failure> {
     let mut first: HashMap<&str, String> = HashMap::default();
     let mut package = String::from("go 0");
     let mut packages = 0usize;
+    let mut start = None;
+    let mut named = Named::new();
+    // A test binary run by itself ends with its verdict alone.
+    let mut verdict = None;
     for (i, line) in lines.iter().enumerate() {
         if let Some(fail) = GO_FAIL.captures(line) {
             let name = fail.get(1).unwrap().as_str();
-            add(
-                &package,
-                name,
-                first.get(name).cloned().or_else(|| below(i, name)),
-            );
+            let location = first.get(name).cloned().or_else(|| below(i, name));
+            let name = name.to_owned();
+            named.push((package.clone(), Failure { name, location }));
         } else if GO_PACKAGE.is_match(line) {
+            let passed = (!line.starts_with("FAIL")).then_some(0);
+            let run = start.take().unwrap_or(i)..i + 1;
+            report.close(std::mem::take(&mut named), passed, run);
             packages += 1;
             package = format!("go {packages}");
             first = HashMap::default();
+            streaming = None;
+            verdict = None;
         } else if let Some(marker) = GO_MARKER.captures(line) {
             let name = marker.get(2).unwrap().as_str();
             streaming = (&marker[1] != "PAUSE").then_some(name);
+            start.get_or_insert(i);
             if &marker[1] == "RUN" {
                 // A test that panicked may have no `--- FAIL` line.
                 let next = lines[i + 1..].iter().find(|l| {
                     l.starts_with("=== ") || l.starts_with("--- ") || l.starts_with("panic: ")
                 });
                 if next.is_some_and(|l| l.starts_with("panic: ")) {
-                    add(
-                        &package,
-                        name,
-                        first.get(name).cloned().or_else(|| below(i, name)),
-                    );
+                    let location = first.get(name).cloned().or_else(|| below(i, name));
+                    let name = name.to_owned();
+                    named.push((package.clone(), Failure { name, location }));
                 }
                 // A rerun (`-count`) is located by its own lines.
                 first.remove(name);
@@ -3081,16 +3415,26 @@ fn failures(text: &str) -> Vec<Failure> {
                     None => break,
                 }
             }
+        } else if matches!(*line, "PASS" | "FAIL") {
+            verdict = Some(*line);
         }
     }
-    found
+    let passed = (verdict == Some("PASS")).then_some(0);
+    if let Some(start) = start.or((!named.is_empty()).then_some(0)) {
+        report.close(named, passed, start..lines.len());
+    }
 }
 
 /// The action line of a test view: `failed=N: name (file:line), ...`, at most
-/// `FAILURES_LISTED` entries then `+M`. Metadata computed from the output,
+/// `FAILURES_LISTED` entries then `+M`, N being the runner's own count when it
+/// printed one. Metadata computed from the output,
 /// never text claimed to occur in it; None when no failure is recognized.
 fn failure_line(text: &str) -> Option<String> {
-    let found = failures(text);
+    let Report {
+        named: found,
+        failed,
+        ..
+    } = failures(text);
     if found.is_empty() {
         return None;
     }
@@ -3108,17 +3452,13 @@ fn failure_line(text: &str) -> Option<String> {
             }
         })
         .collect();
-    let more = found.len().saturating_sub(FAILURES_LISTED);
+    let more = failed.saturating_sub(entries.len());
     let more = if more > 0 {
         format!(", +{more}")
     } else {
         String::new()
     };
-    Some(format!(
-        "failed={}: {}{more}\n",
-        found.len(),
-        entries.join(", ")
-    ))
+    Some(format!("failed={failed}: {}{more}\n", entries.join(", ")))
 }
 
 /// Lines that report a failure in themselves, anchored where compilers,
@@ -3149,15 +3489,25 @@ const SIGNATURE_LABEL: usize = 80;
 /// the first of them as a short label. None when the output reports no
 /// failure: a passing run never has a signature.
 pub fn failure_signature(text: &str) -> Option<(String, String)> {
-    let mut reports: BTreeSet<String> = failures(text)
+    let report = failures(text);
+    let mut reports: BTreeSet<String> = report
+        .named
         .into_iter()
         .map(|f| format!("test {}", f.name))
         .collect();
     let mut label = reports.first().map(|r| r["test ".len()..].to_owned());
     let mut key = String::new();
-    for line in text.lines() {
+    // Lines a passing run printed: an error its tests expected or logged.
+    let mut passed = report.passed;
+    passed.sort_unstable_by_key(|run| run.start);
+    let mut passed = passed.into_iter().peekable();
+    for (i, line) in text.lines().enumerate() {
         if reports.len() >= SIGNATURE_LINES {
             break;
+        }
+        while passed.next_if(|run| run.end <= i).is_some() {}
+        if passed.peek().is_some_and(|run| run.contains(&i)) {
+            continue;
         }
         // Colored runners wrap `FAIL` in escapes: match the display copy.
         let line = clean::line_view(line);

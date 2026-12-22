@@ -598,7 +598,8 @@ name, plus lines that report one where compilers and runners write them
 an exception type opening a line, pytest's `E   `, `npm ERR!`), read on the
 display copy and masked by template, so timings, counters and addresses do
 not make a new failure while a different failing test or message does. A
-passing run, whose summaries count `0 failed`, has no failure. Failures are
+passing run, whose summaries count `0 failed`, has no failure, and the errors
+its tests print are not read as one. Failures are
 keyed by program and counted in the context's private state (at most 32 per
 turn). A subagent's context starts one turn at its `SubagentStart` and keeps
 it for its whole life, since a subagent works on one task and gets no prompt
@@ -638,7 +639,15 @@ reads take anchors too. The view depends on the anchors; the artifact does not.
 
 **Tests.** A view of the tests profile whose output contains recognized
 failures gets a metadata line below the header: `failed=N: name (file:line),
-...`, at most five entries then `+M`. Recognized: cargo test (`---- name stdout
+...`, at most five entries then `+M`. N is the runner's own count when it
+printed one (`test result: FAILED. 2 passed; 1 failed`, `1 failed, 4 passed in
+0.3s`, jest's and vitest's `Tests` line), and a run it counts no failure in
+names none: a passing test's output comes in the same shapes (`cargo test --
+--show-output` prints a `---- name stdout ----` block for each, a log line reads
+`ERROR app.db - ...`, jest titles a deprecation `●`). A name therefore needs
+evidence: cargo's own list or its `failures:` section, pytest's summary (or a
+test ID where its heading was cut off), a file jest marks `FAIL`, vitest's
+`Failed` rule, a Go package whose line is not `ok`. Recognized: cargo test (`---- name stdout
 ----` and its panic location), pytest (`FAILED`/`ERROR` summary lines and the
 deepest `file.py:N:` of their section), jest and vitest (`●` or `FAIL file >
 name` titles and their first frame outside `node_modules`) and go test (`---
