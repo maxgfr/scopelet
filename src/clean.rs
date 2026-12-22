@@ -22,17 +22,25 @@ pub(crate) fn line_count(text: &str) -> usize {
 /// What a terminal would have left on screen for this line: terminal control
 /// sequences removed and only the last carriage-return overwrite kept.
 pub(crate) fn line_view(line: &str) -> Cow<'_, str> {
-    line_view_keeping(line, |_| false).0
+    line_view_keeping(line, |_| None).0
 }
 
 /// Written between the texts of one line that a carriage return separated.
 pub(crate) const REWRITTEN: char = '\u{240d}';
 
-/// `line_view` that also shows the overwritten texts `keep` selects, one per
+/// Bytes of overwritten text shown in front of a line's last state.
+const REWRITTEN_ROOM: usize = 512;
+
+/// `line_view` that also shows the overwritten texts `keep` ranks, one per
 /// template, each followed by `REWRITTEN`: an error printed before a progress
 /// bar redrew its line is not on the screen any more, but it was reported.
+/// They take `REWRITTEN_ROOM` at most, the lowest rank first, so the last
+/// state is always in view.
 /// The second value says whether overwritten text was left out.
-pub(crate) fn line_view_keeping(line: &str, keep: impl Fn(&str) -> bool) -> (Cow<'_, str>, bool) {
+pub(crate) fn line_view_keeping(
+    line: &str,
+    keep: impl Fn(&str) -> Option<u8>,
+) -> (Cow<'_, str>, bool) {
     let body = body(line);
     if memchr::memchr2(0x1b, b'\r', body.as_bytes()).is_none() {
         return (Cow::Borrowed(body), false);
@@ -42,25 +50,47 @@ pub(crate) fn line_view_keeping(line: &str, keep: impl Fn(&str) -> bool) -> (Cow
     // the final state. Skipping empties keeps a trailing `\r` from blanking it.
     let mut segments = stripped.split('\r').filter(|segment| !segment.is_empty());
     let last = segments.next_back().unwrap_or("");
-    let mut view = String::new();
     let mut hidden = false;
-    let mut shown: Vec<String> = Vec::new();
     let mut key = String::new();
-    for segment in segments.filter(|segment| *segment != last) {
-        if keep(segment) {
-            template_into(segment, &mut key);
-            if shown.is_empty() {
-                shown.push(String::new());
-                template_into(last, &mut shown[0]);
+    let mut templates: foldhash::HashSet<String> = Default::default();
+    // Rank, position and text of each overwritten text worth showing.
+    let mut kept: Vec<(u8, usize, &str)> = Vec::new();
+    for (i, segment) in segments.filter(|segment| *segment != last).enumerate() {
+        if let Some(rank) = keep(segment) {
+            if templates.is_empty() {
+                template_into(last, &mut key);
+                templates.insert(key.clone());
             }
-            if !shown.contains(&key) {
-                shown.push(key.clone());
-                view.push_str(segment);
-                view.push(REWRITTEN);
+            template_into(segment, &mut key);
+            if !templates.contains(&key) {
+                templates.insert(key.clone());
+                kept.push((rank, i, segment));
                 continue;
             }
         }
         hidden = true;
+    }
+    kept.sort_unstable();
+    let mut room = REWRITTEN_ROOM;
+    let mut shown: Vec<(usize, &str)> = Vec::new();
+    for (_, i, segment) in kept {
+        if segment.len() + REWRITTEN.len_utf8() <= room {
+            room -= segment.len() + REWRITTEN.len_utf8();
+            shown.push((i, segment));
+            continue;
+        }
+        hidden = true;
+        if shown.is_empty() {
+            let cut = (0..=room).rev().find(|&at| segment.is_char_boundary(at));
+            shown.push((i, &segment[..cut.unwrap_or(0)]));
+            room = 0;
+        }
+    }
+    shown.sort_unstable();
+    let mut view = String::new();
+    for (_, segment) in shown {
+        view.push_str(segment);
+        view.push(REWRITTEN);
     }
     view.push_str(last);
     (Cow::Owned(view), hidden)
@@ -400,7 +430,8 @@ mod tests {
     #[test]
     fn overwritten_text_worth_keeping_is_shown_and_the_rest_is_reported() {
         let view = |line| {
-            let (view, hidden) = line_view_keeping(line, |s| s.contains("error"));
+            let keep = |s: &str| s.contains("error").then_some(0);
+            let (view, hidden) = line_view_keeping(line, keep);
             (view.into_owned(), hidden)
         };
         assert_eq!(view("plain\r\n"), ("plain".into(), false));

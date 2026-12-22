@@ -509,3 +509,68 @@ fn standalone_compression_preserves_interruption_exit_status() {
     drop(input);
     assert_eq!(child.wait().unwrap().code(), Some(130));
 }
+
+/// Outputs whose cost once grew with the square of their size: each took from
+/// seventeen seconds to minutes. The bound is far above what they take now,
+/// even in a debug build on a busy machine.
+#[test]
+fn repeated_names_and_rewritten_lines_take_linear_time() {
+    let word = |i: usize| -> String {
+        let digits = i.to_string().into_bytes();
+        digits.iter().map(|b| (b'a' + b - b'0') as char).collect()
+    };
+    // Every file fails a test of the same name.
+    let count = 8000;
+    let mut pytest = String::from("=== FAILURES ===\n");
+    for i in 0..count {
+        pytest += &format!(
+            "_____ test_smoke _____\n\n    def test_smoke():\n>       assert {i} == 0\nE       assert {i} == 0\n\ntests/test_{i}.py:3: AssertionError\n"
+        );
+    }
+    pytest += "=== short test summary info ===\n";
+    for i in 0..count {
+        pytest += &format!("FAILED tests/test_{i}.py::test_smoke - assert {i} == 0\n");
+    }
+    // One test reported by one long section, over and over.
+    let repeated = format!(
+        "_____ test_x _____\n{}=== short test summary info ===\n{}",
+        "a.py:3: AssertionError\n".repeat(20_000),
+        "FAILED a.py::test_x\n".repeat(20_000)
+    );
+    // One line rewritten by a different error each time.
+    let rewritten: String = (0..200_000)
+        .map(|i| format!("error: cannot open {}\r", word(i)))
+        .collect();
+    // One word that names errors, and reports none.
+    let named = format!("{}\n", "error/".repeat(300_000)) + &"ok\n".repeat(3000);
+    for (name, raw, shown) in [
+        (
+            "pytest",
+            pytest,
+            "failed=8000: tests/test_0.py::test_smoke (tests/test_0.py:3), ",
+        ),
+        ("repeated", repeated, "failed=1: a.py::test_x (a.py:3)\n"),
+        (
+            "rewritten",
+            format!("start\n{rewritten}100% done\nend\n"),
+            "100% done",
+        ),
+        ("named", named, "error/error/"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let view = scopelet::compress::automatic_anchored(
+            "cli",
+            raw.as_bytes(),
+            Some(dir.path().to_path_buf()),
+            Some(scopelet::commands::Profile::Tests),
+            None,
+            &[],
+        );
+        let took = started.elapsed();
+        let view = String::from_utf8_lossy(&view[..view.len().min(8192)]);
+        assert!(view.starts_with("[scopelet v5 "), "{name}: {view}");
+        assert!(view.contains(shown), "{name}: {view}");
+        assert!(took.as_secs() < 15, "{name} took {took:?}");
+    }
+}

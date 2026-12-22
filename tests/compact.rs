@@ -329,6 +329,29 @@ fn text_overwritten_by_a_carriage_return_is_never_dropped_silently() {
     );
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
 
+    // Many of them leave the last state its room: an error goes before the
+    // warnings, whatever comes first, and what is left out is said to be.
+    let warnings: String = (0..400)
+        .map(|i| format!("warning: {} is old\r", letters(i)))
+        .collect();
+    let raw = format!("{noise}{warnings}error: disk full\r{warnings}100% done\n{noise}");
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("error: disk full\u{240d}"), "{text}");
+    assert!(text.contains("\u{240d}100% done\n"), "{text}");
+    assert!(
+        first_line(&text).contains(" omitted=0 abridged=1;"),
+        "{text}"
+    );
+    // One longer than that room is cut, not lost.
+    let raw = format!("{noise}error: {}\r100% done\n{noise}", "é".repeat(2000));
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("error: éé"), "{text}");
+    assert!(text.contains("\u{240d}100% done\n"), "{text}");
+    assert!(
+        first_line(&text).contains(" omitted=0 abridged=1;"),
+        "{text}"
+    );
+
     let rows: Vec<String> = (0..400)
         .map(|i| format!("row {i},value {}", i * 7))
         .collect();

@@ -139,7 +139,13 @@ fn diagnostic(pattern: &regex::Regex, line: &str) -> bool {
 
 /// The first words of the line for which `diagnostic` holds.
 fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
+    // The end of the last name found: what else matches inside it is as much
+    // a part of it, and one long name is read once.
+    let mut named = 0;
     let found = pattern.find_iter(line).find(|m| {
+        if m.end() <= named {
+            return false;
+        }
         let start = m.start() + (m.as_str().len() - m.as_str().trim_start().len());
         let begin = line[..start]
             .rfind(char::is_whitespace)
@@ -149,9 +155,22 @@ fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
             .map_or(line.len(), |i| m.end() + i);
         let token = &line[begin..end];
         let name = token.trim_end_matches(|c: char| c.is_ascii_digit() || ":,;)]}'\"`".contains(c));
-        !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name))
+        let reports = !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name));
+        named = if reports { named } else { end };
+        reports
     });
     found.map(|m| m.as_str())
+}
+
+/// A line as a view shows it, and whether overwritten text was left out.
+fn shown_line(line: &str) -> (Cow<'_, str>, bool) {
+    clean::line_view_keeping(line, |text| {
+        if diagnostic(&STRONG, text) {
+            Some(0)
+        } else {
+            diagnostic(&WEAK, text).then_some(1)
+        }
+    })
 }
 
 /// A phrase of `STRONG` alone, which `EXPLICIT` does not confirm: the words
@@ -1249,9 +1268,7 @@ fn text_units<'a>(
     // Lines whose overwritten text is not shown: shown in part.
     let mut rewritten: Vec<u32> = Vec::new();
     for (i, line) in record.text.split_inclusive('\n').enumerate() {
-        let (view, hidden) = clean::line_view_keeping(line, |text| {
-            diagnostic(&STRONG, text) || diagnostic(&WEAK, text)
-        });
+        let (view, hidden) = shown_line(line);
         if hidden {
             rewritten.push(i as u32);
         }
@@ -2898,15 +2915,35 @@ fn failures(text: &str) -> Vec<Failure> {
         });
         titles.entry(test).or_default().push(k);
     }
-    // The `file:line` locations of a section, in order.
-    let locations = |k: usize| {
-        let start = sections[k].0 + 1;
-        let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
-        lines[start..end]
-            .iter()
-            .take_while(|l| !l.starts_with("====="))
-            .filter_map(|l| PYTEST_LOCATION.captures(l))
+    // The last `file:line` of each section, and the first section of a title
+    // that goes through a file. Read once, and only when a summary asks.
+    type Located<'t> = (
+        Vec<Option<(&'t str, &'t str)>>,
+        HashMap<(&'t str, &'t str), usize>,
+    );
+    let read_sections = || -> Located<'_> {
+        let mut last = vec![None; sections.len()];
+        let mut through = HashMap::default();
+        for (test, titled) in &titles {
+            for &k in titled {
+                let start = sections[k].0 + 1;
+                let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
+                for location in lines[start..end]
+                    .iter()
+                    .take_while(|l| !l.starts_with("====="))
+                    .filter_map(|l| PYTEST_LOCATION.captures(l))
+                {
+                    let part = |n: usize| location.get(n).unwrap().as_str();
+                    last[k] = Some((part(1), part(2)));
+                    if titled.len() > 1 {
+                        through.entry((*test, part(1))).or_insert(k);
+                    }
+                }
+            }
+        }
+        (last, through)
     };
+    let located: std::cell::LazyCell<Located<'_>, _> = std::cell::LazyCell::new(read_sections);
     for line in &lines {
         let Some(summary) = PYTEST_SUMMARY.captures(line) else {
             continue;
@@ -2920,13 +2957,13 @@ fn failures(text: &str) -> Vec<Failure> {
         // one that goes through its own file. One that no section names for
         // sure gets no location rather than another test's.
         let titled = titles.get(test).map_or(&[][..], Vec::as_slice);
-        let own = |k: &usize| locations(*k).any(|c| &c[1] == file);
         let location = match titled {
+            [] => None,
             [only] => Some(*only),
-            several => several.iter().copied().find(|k| own(k)),
+            _ => located.1.get(&(test, file)).copied(),
         }
-        .and_then(|k| locations(k).last())
-        .map(|c| format!("{}:{}", &c[1], &c[2]));
+        .and_then(|k| located.0[k])
+        .map(|(file, line)| format!("{file}:{line}"));
         add("pytest", id, location);
     }
     // jest and vitest
@@ -3003,7 +3040,7 @@ fn failures(text: &str) -> Vec<Failure> {
         } else if GO_PACKAGE.is_match(line) {
             packages += 1;
             package = format!("go {packages}");
-            first.clear();
+            first = HashMap::default();
         } else if let Some(marker) = GO_MARKER.captures(line) {
             let name = marker.get(2).unwrap().as_str();
             streaming = (&marker[1] != "PAUSE").then_some(name);
