@@ -2139,6 +2139,57 @@ fn lockfile_free_diffs_spend_the_budget_on_dense_files_first() {
 /// by count and extension, with its first and last entries; a small one is
 /// listed whole. A listing that fits is never folded.
 #[test]
+fn matches_without_line_numbers_are_not_read_as_a_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    // `rg '^import'` into a pipe: `path:text`, no line number.
+    let raw: String = (0..300)
+        .map(|i| {
+            let name = letters(i);
+            format!("src/{}/{name}.ts:import {{ {name} }} from \"x\"\n", i % 3)
+        })
+        .collect();
+    let output = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    // A summary of files would say the matches are names in a directory.
+    assert!(!output.contains(" files="), "{output}");
+    for match_line in raw.lines().take(20) {
+        assert!(output.contains(match_line), "{match_line}\n{output}");
+    }
+}
+
+#[test]
+fn a_time_or_a_date_is_not_the_path_of_a_match() {
+    let dir = tempfile::tempdir().unwrap();
+    // `grep ready app.log`: the matches of one file, no path before them.
+    for stamp in [
+        "2026-12-01 07:",
+        "2026-12-01T07:",
+        "Dec  1 07:",
+        "07:",
+        "[07:",
+    ] {
+        let raw: String = (0..400)
+            .map(|i| format!("{stamp}{:02}:{:02} {} ready\n", i / 60, i % 60, letters(i)))
+            .collect();
+        let output = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+        assert!(!output.contains(" file="), "{output}");
+        assert!(output.contains(raw.lines().nth(2).unwrap()), "{output}");
+    }
+    // Beside real matches, a path with digits and its context still group.
+    let raw: String = (1..400)
+        .map(|i| {
+            let sep = if i % 3 == 0 { ':' } else { '-' };
+            format!("logs/2026-12-01.log{sep}{i}{sep}07:00:01 {}\n", letters(i))
+        })
+        .collect();
+    let output = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    assert!(
+        output.contains(" file=logs/2026-12-01.log more="),
+        "{output}"
+    );
+    assert!(!output.contains(" file=logs/2026 "), "{output}");
+}
+
+#[test]
 fn listing_folds_large_directories_and_keeps_small_ones() {
     let dir = tempfile::tempdir().unwrap();
     let mut raw = String::from(".\n./README.md\n./src\n./src/lib\n");
