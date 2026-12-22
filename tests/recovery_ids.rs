@@ -144,6 +144,30 @@ fn a_short_id_resolves_and_an_ambiguous_one_fails() {
 }
 
 #[test]
+fn expand_finds_text_as_the_view_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Colours sit between the words the view shows side by side.
+    let mut raw = log(500);
+    let line = "\u{1b}[31mFAILED\u{1b}[0m tests/a.py::\u{1b}[1mtest_x\u{1b}[0m\n";
+    raw.push_str(line);
+    raw.push_str(&log(500));
+    compressed(dir.path(), &raw);
+    for find in [
+        &["FAILED tests/a.py::test_x"][..],
+        &["^FAILED tests/a.py::test_x$", "--regex"],
+        // The original's own bytes are searched as before.
+        &["\u{1b}[31mFAILED"],
+    ] {
+        let args = ["expand", "last", "--context", "0", "--find"];
+        let found = json(&cli(dir.path(), &[&args[..], find].concat()));
+        assert_eq!(found["total_records"], 1, "{find:?}: {found}");
+        assert_eq!(found["records"][0]["start_line"], 502, "{found}");
+        // What is returned is the source line, codes included.
+        assert_eq!(found["records"][0]["text"], line);
+    }
+}
+
+#[test]
 fn expand_finds_by_prefix_with_regex_and_ignored_case() {
     let dir = tempfile::tempdir().unwrap();
     let artifact = compressed(dir.path(), &log(500));

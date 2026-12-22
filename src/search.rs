@@ -10,6 +10,8 @@ pub(crate) struct Search {
     context: usize,
     /// A pattern can match nothing at all (`^$`, `x*`).
     empty: bool,
+    /// Lines match without their terminal control sequences too.
+    shown: bool,
 }
 impl Search {
     pub(crate) fn new(
@@ -54,7 +56,14 @@ impl Search {
             set,
             all,
             context,
+            shown: false,
         })
+    }
+    /// Also find text as a view shows it: colours split `FAILED test_x` in an
+    /// original, and a reader copies what it was shown.
+    pub(crate) fn matching_shown_text(mut self) -> Self {
+        self.shown = true;
+        self
     }
     fn any(&self, text: &str) -> bool {
         self.set.as_ref().map_or_else(
@@ -89,7 +98,8 @@ impl Search {
         let mut out = Vec::new();
         for mut r in records {
             let content = r.searchable_ref();
-            if !self.matches(&content) {
+            let shown = self.shown && memchr::memchr(0x1b, content.as_bytes()).is_some();
+            if !shown && !self.matches(&content) {
                 continue;
             }
             if r.value.is_some()
@@ -105,7 +115,7 @@ impl Search {
             let lines: Vec<_> = text.split_inclusive('\n').collect();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for (i, line) in lines.iter().enumerate() {
-                if self.line(line) {
+                if self.line(line) || shown && self.line(&crate::clean::without_escapes(line)) {
                     let start = i.saturating_sub(self.context);
                     let end = (i + self.context + 1).min(lines.len());
                     if let Some(last) = spans.last_mut().filter(|last| start <= last.1) {

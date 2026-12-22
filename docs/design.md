@@ -428,8 +428,9 @@ the overwritten ones that carry a diagnostic (one per template, each followed
 by `␍`): an error printed under a progress bar is off the screen, not
 unsaid. A line whose other segments differ from the one shown counts as
 abridged. The copy
-never changes the number of lines, so labels stay absolute and `expand --find`
-still searches the original bytes. A single line larger than the budget is cut
+never changes the number of lines, so labels stay absolute. `expand --find`
+searches the original bytes, and each line without its control sequences too,
+so text copied from a view is found; it returns the source line as it was. A single line larger than the budget is cut
 on a character boundary behind `text_truncated bytes=N`, where N is the
 original line length without its terminator, so a giant line does not force
 the whole stream through unchanged. JSON records are never split; when no

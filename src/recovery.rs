@@ -18,7 +18,7 @@ pub fn search(
     context: usize,
     source: Option<&str>,
 ) -> Result<Dataset> {
-    let search = Search::new(patterns, false, regex, ignore_case, context)?;
+    let search = Search::new(patterns, false, regex, ignore_case, context)?.matching_shown_text();
     // A blob searched by its own reference is read and verified once: the
     // bytes that gave its length are the ones searched below.
     let mut read = None;
