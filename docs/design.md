@@ -476,7 +476,11 @@ lines, the context Git shows around a change.
 first occurrence of each strong diagnostic template (`error`, `failed`,
 `panic`, `exception`, `traceback`, `fatal`, `npm ERR!`, `FAILED`, Go's
 `--- FAIL`, `✗`, `✖`, error and exception type names such as `TypeError` or
-`NullPointerException`, test summaries and the like); repeated strong
+`NullPointerException`, test summaries and the like, and what tools print for a
+failure without any such word: `Segmentation fault`, `undefined reference`,
+`command not found`, `No such file or directory`, `Permission denied`, `exit
+code 3`, `3 failures`, `CrashLoopBackOff`, `ECONNREFUSED`, `CONFLICT (`, `not
+ok`, a plan's `will be destroyed`; a count or code of 0 is none); repeated strong
 diagnostics, the first occurrence of each weak template (`warning`, `warn`,
 `deprecated`) and singleton lines of a mostly folded record; context (three
 lines before and eight after a strong diagnostic, stack frames of JavaScript,

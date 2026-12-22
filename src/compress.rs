@@ -72,8 +72,18 @@ static PERSISTED_MARKER: LazyLock<memchr::memmem::Finder<'static>> =
 /// classes and folding cost compiling a larger one on every call (every hook
 /// is a new process).
 static STRONG: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i-u:\b(error|errors|failed|failure|panic|panicked|exception|traceback|fatal|assertionerror|caused by|test result|tests? passed|tests? failed)\b)|(?-u:\b[A-Z][A-Za-z]*(Error|Exception)\b)|npm ERR!|^(?-u:\s*)(FAIL|FAILED|--- FAIL|E {2,}|FATAL|×|✕|✗|✖)").unwrap()
+    regex::Regex::new(&format!(
+        r"(?i-u:\b({WORDS}|{PHRASES})\b)|(?-u:\b[A-Z][A-Za-z]*(Error|Exception)\b)|(?-u:\b({NAMES})\b)|(?i-u:\b[1-9][0-9]* failures(\s*$|[,.;)]))|npm ERR!|^(?-u:\s*)(FAIL|FAILED|--- FAIL|E {{2,}}|E: |FATAL|CONFLICT \(|not ok |! \[rejected\]|×|✕|✗|✖)"
+    ))
+    .unwrap()
 });
+const WORDS: &str = "error|errors|failed|failure|panic|panicked|exception|traceback|fatal|assertionerror|caused by|test result|tests? passed|tests? failed";
+/// How tools report a failure without any of those words: the shell and the
+/// kernel, linkers, package managers, a plan that destroys. Only phrases a
+/// run that went well does not print, with a count or a code that is not 0.
+const PHRASES: &str = "segmentation fault|core dumped|undefined reference|undefined symbols?|symbol\\(s\\) not found|command not found|no such file or directory|permission denied|access denied|connection refused|operation timed out|timed out after|out of memory|oomkilled|killed process|terminate called|(?:exit|exited with) (?:code|status):? [1-9][0-9]*|failures[:=] ?[1-9][0-9]*|[1-9][0-9]* (?:[a-z]+ )*vulnerabilit(?:y|ies)|crashloopbackoff|imagepullbackoff|errimagepull|must be replaced|will be destroyed";
+/// Codes and levels written in upper case.
+const NAMES: &str = "CRITICAL|ERR_[A-Z0-9_]+|ENOENT|EACCES|EPERM|EADDRINUSE|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOSPC|ENOMEM";
 /// Advisory lines: shown once per template, never ahead of a diagnostic.
 /// A passing test is not an advisory. Listing it here grouped every `PASS`
 /// line by exact text, which stopped a suite of passes from folding and let
