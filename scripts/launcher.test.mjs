@@ -194,10 +194,13 @@ test('a temporary left by a killed install does not block the next one, and old 
     // this one are given the same id.
     writeFileSync(join(cache, 'scopelet.4242.tmp'), 'partial download');
     writeFileSync(join(cache, 'scopelet.4242.tmp.sha256'), 'partial');
-    // One from hours ago is nobody's any more; a file that is not a
-    // temporary of the launcher is not touched whatever its age.
+    // One from hours ago is nobody's any more; a file that is not named as
+    // the launcher names its temporaries is not touched whatever its age.
     const old = new Date(Date.now() - 7_200_000);
-    for (const name of ['scopelet.old.tmp', 'scopelet.old.tmp.sha256', 'notes.txt']) {
+    const uuid = '0b9d2c5e-7a41-4f6e-9c3d-1e2f3a4b5c6d';
+    const foreign = ['notes.txt', 'scopelet.notes.tmp', 'scopelet.notes.tmp.sha256', `scopelet.${uuid}.tmp.bak`,
+      `my.scopelet.${uuid}.tmp`, 'scopelet.AB9D2C5E-7A41-4F6E-9C3D-1E2F3A4B5C6D.tmp'];
+    for (const name of [`scopelet.${uuid}.tmp`, `scopelet.${uuid}.tmp.sha256`, ...foreign]) {
       writeFileSync(join(cache, name), 'left behind');
       utimesSync(join(cache, name), old, old);
     }
@@ -209,7 +212,25 @@ test('a temporary left by a killed install does not block the next one, and old 
     assert.equal(result.stdout, 'fresh release\n');
     assert.equal(readFileSync(join(cache, 'scopelet.sha256'), 'utf8'), expected);
     assert.deepEqual(readdirSync(cache).sort(),
-      ['notes.txt', 'scopelet', 'scopelet.4242.tmp', 'scopelet.4242.tmp.sha256', 'scopelet.sha256']);
+      [...foreign, 'scopelet', 'scopelet.4242.tmp', 'scopelet.4242.tmp.sha256', 'scopelet.sha256'].sort());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a directory named like a temporary stays and does not stop the sweep', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'scopelet-folder-'));
+  try {
+    const cache = join(dir, 'scopelet', 'bin', version);
+    mkdirSync(cache, { recursive: true });
+    const old = new Date(Date.now() - 7_200_000);
+    const [folder, last] = ['0', 'f'].map(digit => `scopelet.${digit}0000000-0000-4000-8000-000000000000.tmp`);
+    mkdirSync(join(cache, folder));
+    writeFileSync(join(cache, last), 'left behind');
+    for (const name of [folder, last]) utimesSync(join(cache, name), old, old);
+    const content = '#!/bin/sh\necho "fresh release"\n';
+    const served = serving(dir, { SHA256SUMS: `${sha256(content)}  scopelet-${target}\n`, [`scopelet-${target}`]: content });
+    const result = run(launcherWith(dir), dir, served.prelude);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(cache).sort(), [folder, 'scopelet', 'scopelet.sha256'].sort());
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

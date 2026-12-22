@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, stat, writeFile, rename, chmod, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, writeFile, rename, chmod, rm } from 'node:fs/promises';
 import { homedir, constants } from 'node:os';
 import { accessSync, statSync, constants as files } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -68,13 +68,16 @@ async function saveChecksum(path, expected) {
   } finally { await rm(temporary, { force: true }); }
 }
 
-// Temporaries of installs that were killed, an hour or more ago.
+// Temporaries of installs that were killed, an hour or more ago. Only a file
+// named with a random UUID as above is one: any other is the user's.
+const leftover = /^scopelet\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp(\.sha256)?$/;
 async function sweep() {
   try {
     for (const name of await readdir(root)) {
-      if (!/^scopelet\..+\.tmp(\.sha256)?$/.test(name)) continue;
+      if (!leftover.test(name)) continue;
       const file = join(root, name);
-      if (Date.now() - (await stat(file)).mtimeMs > 3_600_000) await rm(file, { force: true });
+      const found = await lstat(file);
+      if (found.isFile() && Date.now() - found.mtimeMs > 3_600_000) await rm(file, { force: true });
     }
   } catch {}
 }
