@@ -954,3 +954,30 @@ fn a_search_for_all_patterns_does_not_count_the_place_behind_the_last_line() {
         assert_eq!(data.records.len(), found, "{text:?}");
     }
 }
+
+/// Numbers are compared by value whatever the size of their exponent.
+#[test]
+fn numbers_with_exponents_of_any_size_compare_by_value() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("project")).unwrap();
+    let count = |value: &str, equals: &str| {
+        let line = format!("{{\"v\":{value}}}\n");
+        fs::write(dir.path().join("project/a.jsonl"), line).unwrap();
+        let output = in_project(
+            dir.path(),
+            &[
+                "query", "--file", "a.jsonl", "--format", "jsonl", "--filter", "/v", "--equals",
+                equals, "--count",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        view["records"][0]["value"]["count"].as_u64().unwrap()
+    };
+    assert_eq!(count("10e9223372036854775807", "1e9223372036854775808"), 1);
+    assert_eq!(
+        count("0.1e-9223372036854775808", "1e-9223372036854775809"),
+        1
+    );
+    assert_eq!(count("1e9223372036854775807", "1e9223372036854775808"), 0);
+}

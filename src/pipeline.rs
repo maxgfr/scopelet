@@ -26,7 +26,7 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => {
             let (a, b) = (a.to_string(), b.to_string());
-            a == b || decimal(&a).is_some_and(|a| decimal(&b) == Some(a))
+            a == b || decimal(&a) == decimal(&b)
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
@@ -41,8 +41,9 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// A JSON number as its sign, its digits without outer zeros and the power of
-/// ten of the last one; None when the exponent does not fit.
-fn decimal(number: &str) -> Option<(bool, String, i64)> {
+/// ten of the last one, written out: two numbers of the same value give the
+/// same three.
+fn decimal(number: &str) -> (bool, String, String) {
     let (negative, number) = match number.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, number),
@@ -54,14 +55,46 @@ fn decimal(number: &str) -> Option<(bool, String, i64)> {
     let zeros = all.len() - digits.len();
     let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
-        return Some((false, String::new(), 0));
+        return (false, String::new(), String::new());
     }
-    let exponent = exponent
-        .parse::<i64>()
-        .ok()?
-        .checked_sub(i64::try_from(fraction.len()).ok()?)?
-        .checked_add(i64::try_from(zeros).ok()?)?;
-    Some((negative, digits.to_owned(), exponent))
+    let exponent = sum(exponent, zeros as i128 - fraction.len() as i128);
+    (negative, digits.to_owned(), exponent)
+}
+
+/// `integer` (an optional sign, then digits, as many as there are) plus `by`, a
+/// difference of lengths.
+fn sum(integer: &str, by: i128) -> String {
+    let (sign, digits) = match integer.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", integer.strip_prefix('+').unwrap_or(integer)),
+    };
+    let digits = digits.trim_start_matches('0');
+    // Up to 30 digits both fit; beyond, `by` cannot change the sign.
+    if digits.len() <= 30 {
+        let size: i128 = digits.parse().unwrap_or(0);
+        let value = if sign.is_empty() { size } else { -size };
+        return (value + by).to_string();
+    }
+    let mut carry = if sign.is_empty() { by } else { -by };
+    let mut digits = digits.as_bytes().to_vec();
+    for digit in digits.iter_mut().rev() {
+        if carry == 0 {
+            break;
+        }
+        let value = i128::from(*digit - b'0') + carry;
+        *digit = b'0' + value.rem_euclid(10) as u8;
+        carry = value.div_euclid(10);
+    }
+    let digits: String = digits.into_iter().map(char::from).collect();
+    let carried = if carry == 0 {
+        String::new()
+    } else {
+        carry.to_string()
+    };
+    format!(
+        "{sign}{}",
+        format!("{carried}{digits}").trim_start_matches('0')
+    )
 }
 
 fn pointer<'a>(record: &'a Record, path: &str) -> Result<&'a Value> {
@@ -215,4 +248,52 @@ pub fn validate(request: &crate::model::Request) -> Result<()> {
         bail!("at most 32 operations");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_equal_when_their_values_are() {
+        let nines = "9".repeat(60);
+        let one_more = format!("1{}", "0".repeat(60));
+        let same = |a: &str, b: &str| {
+            let (a, b): (Value, Value) = (
+                serde_json::from_str(a).unwrap(),
+                serde_json::from_str(b).unwrap(),
+            );
+            assert_eq!(same_value(&a, &b), same_value(&b, &a));
+            same_value(&a, &b)
+        };
+        for (a, b) in [
+            ("1", "1.0"),
+            ("1", "1e0"),
+            ("-1.50", "-15e-1"),
+            ("0", "-0.0e99999999999999999999999"),
+            ("10e9223372036854775807", "1e9223372036854775808"),
+            ("0.1e-9223372036854775808", "1e-9223372036854775809"),
+            ("1e+00000000000000000000000000000000000000005", "100000"),
+            ("0.001e3", "1"),
+            // Carries and borrows through every digit, and across zero.
+            (&format!("10e{nines}"), &format!("1e{one_more}")),
+            (&format!("0.1e{one_more}"), &format!("1e{nines}")),
+            (&format!("0.1e-{nines}"), &format!("1e-{one_more}")),
+            (&format!("10e-{one_more}"), &format!("1e-{nines}")),
+            ("100e-1", "10"),
+            ("0.01e1", "1e-1"),
+        ] {
+            assert!(same(a, b), "{a} is {b}");
+        }
+        for (a, b) in [
+            ("9007199254740993", "9007199254740992"),
+            ("1", "-1"),
+            ("1e9223372036854775807", "1e9223372036854775808"),
+            ("1e9223372036854775808", "1e-9223372036854775808"),
+            (&format!("1e{nines}"), &format!("1e{one_more}")),
+            (&format!("1e{nines}"), &format!("1e-{nines}")),
+        ] {
+            assert!(!same(a, b), "{a} is not {b}");
+        }
+    }
 }
