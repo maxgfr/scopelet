@@ -3013,7 +3013,9 @@ fn a_query_says_when_a_repeated_json_key_dropped_a_value() {
 #[test]
 fn a_hook_keeps_its_originals_in_the_cache_directory_it_is_given() {
     let dir = tempfile::tempdir().unwrap();
-    let given = dir.path().join("given cache");
+    // As the process sees its own directory: macOS names it /var, a link to
+    // /private/var.
+    let given = dir.path().canonicalize().unwrap().join("given cache");
     let hook = |agent: &str, event: Value| -> Value {
         let output = cli(dir.path())
             // Relative: the agent that expands a view may be elsewhere.
