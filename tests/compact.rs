@@ -529,6 +529,65 @@ fn crowded_distinct_diagnostics_keep_first_and_final_evidence() {
 }
 
 #[test]
+fn failures_that_never_say_error_survive_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let failures = [
+        "Segmentation fault (core dumped)",
+        "main.o: undefined reference to `parse_config'",
+        "ld: symbol(s) not found for architecture arm64",
+        "E: Unable to locate package libfoo-dev",
+        "bash: line 3: terraform: command not found",
+        "cat: conf/app.toml: No such file or directory",
+        "mkdir: /srv/data: Permission denied",
+        "Out of memory: Killed process 4121 (node)",
+        "2026-12-01 07:00:01 CRITICAL db: replica lost",
+        "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install",
+        "connect ECONNREFUSED 127.0.0.1:5432",
+        "CONFLICT (content): Merge conflict in src/app.rs",
+        "terminate called after throwing an instance of 'std::bad_alloc'",
+        "make: *** [Makefile:12: build] Terminated, exit status 2",
+        "Process completed with exit code 137.",
+        "not ok 14 - parses a trailing comma",
+        "7 vulnerabilities (2 moderate, 5 high)",
+        "40 examples, 3 failures",
+        "Failures: 2",
+        " ! [rejected]        main -> main (non-fast-forward)",
+        "web-7d9c 0/1 CrashLoopBackOff 12",
+        "  # aws_db_instance.main must be replaced",
+        "  # aws_s3_bucket.logs will be destroyed",
+        "curl: (28) Operation timed out after 5000 milliseconds",
+    ];
+    for failure in failures {
+        let noise = distinct_lines(3000);
+        let (before, after) = noise.split_at(noise.len() / 2);
+        let (head, rest) = after.split_once('\n').unwrap();
+        let raw = format!("{before}{head}\n{failure}\n{rest}");
+        let text = compress(dir.path(), raw.as_bytes(), 4096);
+        assert!(text.contains(failure), "{failure:?} missing in:\n{text}");
+    }
+    // A run that went well says these words too: such a line is no outcome,
+    // so it does not cut the ordinary lines to a quarter of the budget.
+    for success in [
+        "Process completed with exit code 0.",
+        "found 0 vulnerabilities",
+        "40 examples, 0 failures",
+        "Failures: 0",
+        "case runs 12 failures 0",
+        "ok 14 - not ok lines are parsed",
+        "job exited with status 0",
+        "read timeout set to 30s",
+        "conflict resolution: ours",
+    ] {
+        let noise = distinct_lines(3000);
+        let (before, after) = noise.split_at(noise.len() / 2);
+        let (head, rest) = after.split_once('\n').unwrap();
+        let raw = format!("{before}{head}\n{success}\n{rest}");
+        let text = compress(dir.path(), raw.as_bytes(), 4096);
+        assert!(text.len() > 3000, "{success:?} ranks:\n{text}");
+    }
+}
+
+#[test]
 fn diagnostic_vocabulary_and_frames_survive_noise() {
     let dir = tempfile::tempdir().unwrap();
     let facts = [
