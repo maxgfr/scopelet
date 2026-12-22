@@ -313,6 +313,57 @@ fn a_script_without_an_interpreter_line_is_run_by_the_shell() {
 
 /// The documented order: stdout whole, then stderr, unless the command joined
 /// them itself.
+/// A signal during the cleanup that follows a complete answer ends the process
+/// with the status of the command, which is what the caller waits for.
+#[test]
+fn a_signal_after_the_answer_keeps_the_status_of_the_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    scopelet::store::Store::open(Some(cache.clone())).unwrap();
+    let age = |path: &std::path::Path| {
+        let month = Duration::from_secs(40 * 86400);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - month)
+            .unwrap();
+    };
+    // Something the cleanup takes a while to read, none of it on the disk.
+    for name in ["a", "b", "c", "d"] {
+        let blob = cache.join("blobs").join(name.repeat(64));
+        let file = std::fs::File::create(&blob).unwrap();
+        file.set_len(200 << 20).unwrap();
+        age(&blob);
+    }
+    let stamp = cache.join("last-clean");
+    std::fs::write(&stamp, b"").unwrap();
+    for (signal, status) in [(libc::SIGTERM, 0), (libc::SIGINT, 7)] {
+        age(&stamp);
+        let _ = std::fs::remove_file(cache.join("clean-index"));
+        let before = std::fs::metadata(&stamp).unwrap().modified().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+            .env("HOME", home.path())
+            .env("SCOPELET_CACHE_DIR", &cache)
+            .args(["run", "--auto", "--", "sh", "-c"])
+            .arg(format!("echo done; exit {status}"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while std::fs::metadata(&stamp).unwrap().modified().unwrap() == before {
+            assert!(started.elapsed() < Duration::from_secs(20), "no cleanup");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: signals the child just started, which has not been waited for.
+        unsafe { libc::kill(child.id() as i32, signal) };
+        let mut printed = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, "done\n");
+        assert_eq!(child.wait().unwrap().code(), Some(status), "{signal}");
+    }
+}
+
 #[test]
 fn a_run_prints_stdout_then_stderr_and_a_joined_stream_in_order() {
     let home = tempfile::tempdir().unwrap();

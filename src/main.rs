@@ -229,7 +229,7 @@ fn main() {
             if let Some(cache) = cache {
                 // Everything is written: a panic must not write it again.
                 std::panic::set_hook(Box::new(move |_| std::process::exit(code)));
-                process::interruptible(|| integration::clean_automatically(cache));
+                process::interruptible_after(code, || integration::clean_automatically(cache));
             }
             std::process::exit(code)
         }

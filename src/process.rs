@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -218,6 +218,8 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<()> {
 
 /// Whether this process is writing its answer, its work done.
 static WRITING: AtomicBool = AtomicBool::new(false);
+/// The status a signal ends the process with then.
+static STATUS: AtomicI32 = AtomicI32::new(130);
 
 /// Run `write`, which writes this process's own output: a termination signal
 /// ends the process there (status 130) instead of only being noted, since
@@ -227,6 +229,13 @@ pub fn interruptible<R>(write: impl FnOnce() -> R) -> R {
     let result = write();
     WRITING.store(false, Ordering::SeqCst);
     result
+}
+
+/// `interruptible` for what follows a complete answer: a signal ends the
+/// process there too, with the status it was about to exit with.
+pub fn interruptible_after<R>(status: i32, rest: impl FnOnce() -> R) -> R {
+    STATUS.store(status, Ordering::SeqCst);
+    interruptible(rest)
 }
 
 /// Turn SIGINT, SIGTERM and SIGHUP into `cancel`, replacing whatever the
@@ -245,7 +254,7 @@ pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
         // Atomic accesses and `_exit`: async-signal-safe.
         if WRITING.load(Ordering::SeqCst) {
             // SAFETY: ends the process without running any handler.
-            unsafe { libc::_exit(130) };
+            unsafe { libc::_exit(STATUS.load(Ordering::SeqCst)) };
         }
         if let Some(cancel) = CANCEL.get() {
             cancel.store(true, Ordering::SeqCst);
