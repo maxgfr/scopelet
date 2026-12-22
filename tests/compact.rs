@@ -1840,6 +1840,54 @@ fn cargo_totals_sum_every_test_binary() {
     assert!(!text.contains("totals "), "{text}");
 }
 
+/// The results of three hundred binaries that passed once took the whole
+/// budget, and the view of a failed run did not say why it failed.
+#[test]
+fn passing_results_never_crowd_out_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = |verdict: &str, passed: usize, failed: usize, k: usize| {
+        format!(
+            "test result: {verdict}. {passed} passed; {failed} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.{k:03}s\n\n"
+        )
+    };
+    let raw: String = (0..300)
+        .map(|k| {
+            let running = format!(
+                "     Running unittests src/lib.rs (target/debug/deps/crate_{}-0123abcd)\n\nrunning {} tests\n",
+                letters(k),
+                k % 9 + 2
+            );
+            let passing: String = (0..=k % 9)
+                .map(|i| format!("test tests::case_{i} ... ok\n"))
+                .collect();
+            if k == 140 {
+                format!(
+                    "{running}{passing}test tests::closes ... FAILED\n\nfailures:\n\n---- tests::closes stdout ----\n\nthread 'tests::closes' panicked at crates/ledger/src/lib.rs:57:9:\nassertion `left == right` failed: ledger out of balance\n  left: 1041\n right: 1042\n\n\nfailures:\n    tests::closes\n\n{}",
+                    result("FAILED", k % 9 + 1, 1, k)
+                )
+            } else {
+                format!("{running}{passing}test tests::last ... ok\n\n{}", result("ok", k % 9 + 2, 0, k))
+            }
+        })
+        .collect::<String>()
+        + "error: test failed, to rerun pass `-p ledger --lib`\n";
+    let text = test_view(dir.path(), &raw);
+    for shown in [
+        "test tests::closes ... FAILED\n",
+        "panicked at crates/ledger/src/lib.rs:57:9:\n",
+        "ledger out of balance\n",
+        " left: 1041\n",
+        "right: 1042\n",
+        "test result: FAILED. 6 passed; 1 failed;",
+        "error: test failed, to rerun pass `-p ledger --lib`\n",
+    ] {
+        assert!(text.contains(shown), "{shown:?} missing in:\n{text}");
+    }
+    // What room is left still goes to the results before any passing test.
+    assert!(text.matches("test result: ok. ").count() >= 10, "{text}");
+    assert!(text.len() <= 4096, "{}", text.len());
+}
+
 /// Each recognized runner's failures are named, with the location to open
 /// first, right below the header.
 #[test]

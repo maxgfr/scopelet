@@ -799,6 +799,9 @@ struct Unit<'a> {
     /// Ranked up by a relevance anchor or a rare number: relevant, not a
     /// diagnostic.
     anchored: bool,
+    /// The result of a test binary that passed: it goes after whatever
+    /// failed, and says enough for the passes around it to stay short.
+    passed: bool,
 }
 
 /// The label in front of a unit. Labels are written when the unit is
@@ -832,7 +835,7 @@ impl<'a> Unit<'a> {
     fn late(&self) -> bool {
         match self.priority {
             2 | 3 => self.phrase,
-            1 => !self.anchored,
+            1 => !(self.anchored || self.passed),
             _ => false,
         }
     }
@@ -849,6 +852,7 @@ impl<'a> Unit<'a> {
             phrase: false,
             weight: 0,
             anchored: false,
+            passed: false,
         }
     }
     /// A text unit; a line too large for the budget is cut on a character
@@ -875,6 +879,7 @@ impl<'a> Unit<'a> {
             phrase: false,
             weight: 0,
             anchored: false,
+            passed: false,
         };
         let cap = limit.min(TRUNCATED_PREFIX);
         let bytes = if unit.size > limit {
@@ -1040,6 +1045,7 @@ fn units<'a>(
             phrase: false,
             weight: 0,
             anchored: false,
+            passed: false,
         };
         anchoring.promote(&mut unit);
         units.push(unit);
@@ -1279,13 +1285,18 @@ fn text_units<'a>(
     // whole once identical lines fold, so nothing similar needs to.
     let exact_only = kind.similar_on_overflow && record.text.len() + 2 * n + 64 <= limit;
     // A test run's per-binary results are its outcome: they never fold
-    // together by their numbers and rank with first diagnostics, so the
-    // results a view shows add up to the run's totals.
-    let mut results = Bits::new(n);
+    // together by their numbers, so the results a view shows add up to the
+    // run's totals. One that failed ranks with first diagnostics; the others
+    // go right after a failure and its detail, which three hundred of them
+    // would leave no room for.
+    let (mut results, mut passed) = (Bits::new(n), Bits::new(n));
     if kind.tests {
         for (i, view) in views.iter().enumerate() {
-            if CARGO_RESULT.is_match(view) {
+            if let Some(result) = CARGO_RESULT.captures(view) {
                 results.set(i);
+                if view.starts_with("test result: ok") && &result[2] == "0" {
+                    passed.set(i);
+                }
             }
         }
     }
@@ -1353,6 +1364,10 @@ fn text_units<'a>(
                 flags.set(i);
             }
         }
+    }
+    // `test result:` announces an outcome, and this one is no diagnostic.
+    for i in (0..n).filter(|&i| passed.get(i)) {
+        strong.clear(i);
     }
     if let Some(roles) = &roles {
         for (i, &role) in roles.iter().enumerate() {
@@ -1698,7 +1713,7 @@ fn text_units<'a>(
         let priority = if first_line == 0 || last + 1 == n {
             4
         } else if results.get(i) {
-            3
+            if passed.get(i) { 1 } else { 3 }
         } else if role(i) == Diff::File {
             2
         } else if matches!(role(i), Diff::Change | Diff::Message) {
@@ -1787,6 +1802,7 @@ fn text_units<'a>(
         let mut unit = Unit::text(record, label, view, raw, priority, limit, bare);
         unit.rewritten = rewritten;
         unit.anchored = odd;
+        unit.passed = passed.get(i);
         unit.phrase = strong.get(i) && phrases.get(i) && !context.get(i);
         if let Some(section) = generated.get(&i) {
             let source = if bare {
@@ -1916,7 +1932,7 @@ struct Kind {
     /// text does not fit; one that fits folds identical lines only.
     similar_on_overflow: bool,
     /// Test runs: cargo's per-binary `test result:` lines are shown before
-    /// ordinary lines and never fold by template.
+    /// ordinary lines, after what failed, and never fold by template.
     tests: bool,
     /// A view whose every record is the one `input` text writes its labels
     /// without `input:` (`view` decides; text units are measured so).
@@ -2590,7 +2606,7 @@ impl Tiers {
             // it says may be told by the lines it stands among.
             diagnostics: units
                 .iter()
-                .any(|u| matches!(u.priority, 2 | 3) && !u.anchored && !u.phrase),
+                .any(|u| u.passed || matches!(u.priority, 2 | 3) && !u.anchored && !u.phrase),
         }
     }
 }

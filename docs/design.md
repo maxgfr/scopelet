@@ -662,9 +662,11 @@ test's is left out. A cargo run
 over two or more test binaries also gets `totals runs=N passed=P failed=F
 ignored=I (every test result line, omitted ones included)`, summed from every
 `test result:` line, since a view rarely has room for all of them and summing
-the ones shown gives a wrong count. The `test result:` lines themselves rank
-with first diagnostics and never fold by template, so the results in view add
-up to the totals whenever they fit: when they did not, live sessions trusted
+the ones shown gives a wrong count. The `test result:` lines themselves
+never fold by template and rank before ordinary lines, so the results in view add
+up to the totals whenever they fit; one that failed ranks with first diagnostics,
+the others behind every diagnostic and its detail, since those of three hundred
+binaries fill any budget: when they did not, live sessions trusted
 their own partial sum over the line, and the 14 tokens of the parenthesis
 are worth keeping. Both lines are computed from the output and never claimed
 to occur in it; together they take at most a quarter of the budget, and one
