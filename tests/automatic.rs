@@ -1867,22 +1867,64 @@ fn concurrent_hooks_of_one_context_all_remember_what_they_showed() {
     }
 }
 
+/// Hooks started one by one and given their events together, so that they work
+/// at the same time: a run that starts them in turn seldom loses anything.
+fn hooks_at_once(dir: &std::path::Path, events: &[Value]) {
+    use std::io::Write;
+    use std::process::{Command as Process, Stdio};
+    let mut hooks: Vec<_> = events
+        .iter()
+        .map(|_| {
+            Process::new(assert_cmd::cargo::cargo_bin!("scopelet"))
+                .env("SCOPELET_CONFIG_DIR", dir.join("config"))
+                .env("SCOPELET_CACHE_DIR", dir.join("cache"))
+                .args(["hook", "claude"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut inputs: Vec<_> = hooks.iter_mut().map(|h| h.stdin.take().unwrap()).collect();
+    for (input, event) in inputs.iter_mut().zip(events) {
+        input.write_all(event.to_string().as_bytes()).unwrap();
+    }
+    // Each reads to the end of its input.
+    drop(inputs);
+    for mut hook in hooks {
+        assert!(hook.wait().unwrap().success());
+    }
+}
+
 /// The same before anything created the directory the state is kept in.
 #[test]
 fn the_first_hooks_of_a_fresh_installation_all_remember_what_they_showed() {
-    let dir = tempfile::tempdir().unwrap();
-    const PARALLEL: usize = 16;
-    std::thread::scope(|scope| {
-        for n in 0..PARALLEL {
-            let dir = dir.path();
-            scope.spawn(move || {
-                let log = format!("call {n} compiled\n").repeat(400);
-                hook(dir, "claude", bash_result("fresh", "make build", &log));
-            });
-        }
-    });
-    let state = session_state(dir.path(), "fresh", None).unwrap();
-    assert_eq!(state["seen"].as_array().unwrap().len(), PARALLEL, "{state}");
+    const PARALLEL: usize = 8;
+    let events: Vec<Value> = (0..PARALLEL)
+        .map(|n| {
+            let log = format!("call {n} compiled\n").repeat(400);
+            bash_result("fresh", "make build", &log)
+        })
+        .collect();
+    for round in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        hooks_at_once(dir.path(), &events);
+        let state = session_state(dir.path(), "fresh", None).unwrap();
+        let seen = state["seen"].as_array().unwrap().len();
+        assert_eq!(seen, PARALLEL, "round {round}: {state}");
+    }
+}
+
+/// A process that ends with the test, whether the test passes or not: left
+/// alive it would keep the output of `cargo test` open.
+#[cfg(unix)]
+struct Holder(std::process::Child);
+#[cfg(unix)]
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Hooks go on without a hook that is held up with the state, lose nothing,
@@ -1896,17 +1938,24 @@ fn a_hook_held_up_with_the_state_blocks_and_erases_nothing() {
     let start = json!({"hook_event_name":"SessionStart","session_id":"h1","source":"startup"});
     hook(dir.path(), "claude", start);
     let folder = dir.path().join("config/sessions");
-    let mut holder = Process::new("python3")
+    let process = Process::new("python3")
         .args([
             "-c",
-            "import fcntl,os,sys,time\nfcntl.flock(os.open(sys.argv[1],os.O_RDONLY),fcntl.LOCK_EX)\nprint('x',flush=True)\ntime.sleep(600)",
+            "import fcntl,os,sys,time\nfcntl.flock(os.open(sys.argv[1],os.O_RDONLY),fcntl.LOCK_EX)\nprint('x',flush=True)\ntime.sleep(60)",
         ])
         .arg(&folder)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut holder = Holder(process);
     let mut held = [0];
-    holder.stdout.take().unwrap().read_exact(&mut held).unwrap();
+    holder
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut held)
+        .unwrap();
 
     let logs: Vec<String> = (0..6)
         .map(|n| format!("call {n} compiled\n").repeat(400))
@@ -1953,8 +2002,7 @@ fn a_hook_held_up_with_the_state_blocks_and_erases_nothing() {
     }
 
     // SIGKILL: no code of the holder runs, and the lock goes with it.
-    holder.kill().unwrap();
-    holder.wait().unwrap();
+    drop(holder);
     let last = "one more line\n".repeat(400);
     hook(dir.path(), "claude", bash_result("h1", "make build", &last));
     for (session, count) in [("h1", 7), ("h2", 6)] {
@@ -1962,6 +2010,48 @@ fn a_hook_held_up_with_the_state_blocks_and_erases_nothing() {
         assert_eq!(state["seen"].as_array().unwrap().len(), count, "{state}");
     }
     assert_eq!(fs::read_dir(folder.join("pending")).unwrap().count(), 0);
+}
+
+/// A session that starts again while another hook has the state is as recent
+/// as one whose start was written at once: a cleanup keeps it.
+#[cfg(unix)]
+#[test]
+fn a_start_taken_in_by_another_hook_keeps_its_session_from_cleanup() {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || json!({"hook_event_name":"SessionStart","session_id":"r1","source":"resume"});
+    hook(dir.path(), "claude", start());
+    let folder = dir.path().join("config/sessions");
+    let state = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    let month = std::time::Duration::from_secs(40 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - month)
+        .unwrap();
+    {
+        let held = fs::File::open(&folder).unwrap();
+        // SAFETY: flock on a valid open descriptor has no memory effects.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        hook(dir.path(), "claude", start());
+    }
+    let other = "another session\n".repeat(400);
+    hook(
+        dir.path(),
+        "claude",
+        bash_result("r2", "make build", &other),
+    );
+    let output = cli(dir.path())
+        .args(["clean", "--older-days", "30"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(state.exists(), "the session just started again");
 }
 
 /// Each context keeps a private JSON state: the main conversation under its
@@ -2012,48 +2102,6 @@ fn session_start_after_compact_or_clear_forgets_shown_outputs() {
         assert_eq!(
             state["seen"] == json!(["0123456789abcdef"]),
             kept,
-/// A session that starts again while another hook has the state is as recent
-/// as one whose start was written at once: a cleanup keeps it.
-#[cfg(unix)]
-#[test]
-fn a_start_taken_in_by_another_hook_keeps_its_session_from_cleanup() {
-    use std::os::fd::AsRawFd;
-    let dir = tempfile::tempdir().unwrap();
-    let start = || json!({"hook_event_name":"SessionStart","session_id":"r1","source":"resume"});
-    hook(dir.path(), "claude", start());
-    let folder = dir.path().join("config/sessions");
-    let state = fs::read_dir(&folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.is_file())
-        .unwrap();
-    let month = std::time::Duration::from_secs(40 * 86400);
-    fs::File::options()
-        .write(true)
-        .open(&state)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - month)
-        .unwrap();
-    {
-        let held = fs::File::open(&folder).unwrap();
-        // SAFETY: flock on a valid open descriptor has no memory effects.
-        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-        hook(dir.path(), "claude", start());
-    }
-    let other = "another session\n".repeat(400);
-    hook(
-        dir.path(),
-        "claude",
-        bash_result("r2", "make build", &other),
-    );
-    let output = cli(dir.path())
-        .args(["clean", "--older-days", "30"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(state.exists(), "the session just started again");
-}
-
             "{source}"
         );
         assert_eq!(

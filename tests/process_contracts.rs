@@ -258,7 +258,9 @@ fn large_output_is_captured_at_pipe_speed() {
 }
 
 /// A script without `#!` runs by its path and by its name, as in a shell. The
-/// kernel of Linux refuses it (ENOEXEC) and leaves that to its caller.
+/// kernel of Linux refuses it (ENOEXEC) and leaves that to its caller; where
+/// the system does it by itself this shows no more than that it still works,
+/// and the unit test of `process::by_shell` proves what Linux relies on.
 #[test]
 fn a_script_without_an_interpreter_line_is_run_by_the_shell() {
     use std::os::unix::fs::PermissionsExt;
@@ -311,8 +313,6 @@ fn a_script_without_an_interpreter_line_is_run_by_the_shell() {
     }
 }
 
-/// The documented order: stdout whole, then stderr, unless the command joined
-/// them itself.
 /// A signal during the cleanup that follows a complete answer ends the process
 /// with the status of the command, which is what the caller waits for.
 #[test]
@@ -364,6 +364,8 @@ fn a_signal_after_the_answer_keeps_the_status_of_the_command() {
     }
 }
 
+/// The documented order: stdout whole, then stderr, unless the command joined
+/// them itself.
 #[test]
 fn a_run_prints_stdout_then_stderr_and_a_joined_stream_in_order() {
     let home = tempfile::tempdir().unwrap();

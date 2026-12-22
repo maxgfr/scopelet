@@ -315,9 +315,16 @@ fn spawn(command: &mut Command) -> std::io::Result<Child> {
         Err(error) if error.raw_os_error() == Some(libc::ENOEXEC) => error,
         started => return started,
     };
-    let Some(script) = script(command) else {
-        return Err(refused);
-    };
+    match by_shell(command) {
+        Some(mut shell) => prepare(&mut shell).spawn(),
+        None => Err(refused),
+    }
+}
+
+/// `command` as `/bin/sh` runs it, when it names a script.
+#[cfg(unix)]
+fn by_shell(command: &Command) -> Option<Command> {
+    let script = script(command)?;
     let mut shell = Command::new("/bin/sh");
     shell.arg(script).args(command.get_args());
     for (name, value) in command.get_envs() {
@@ -329,7 +336,7 @@ fn spawn(command: &mut Command) -> std::io::Result<Child> {
     if let Some(directory) = command.get_current_dir() {
         shell.current_dir(directory);
     }
-    prepare(&mut shell).spawn()
+    Some(shell)
 }
 
 /// The file `command` names, looked up on the PATH as it is to start it;
@@ -531,4 +538,53 @@ pub fn exit_code(result: &Captured) -> i32 {
             1
         }
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// What follows a refusal to execute a script, on the systems whose
+    /// `execvp` already does it as well, where no run of a script shows it.
+    #[test]
+    fn the_shell_runs_a_script_as_the_command_would_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin dir");
+        std::fs::create_dir(&bin).unwrap();
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let path = bin.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        file(
+            "script",
+            b"echo \"$# $1 $KEPT ${GONE-unset} $PWD\"\nexit 5\n",
+            0o755,
+        );
+        file("notes", b"echo no\n", 0o644);
+        file("foreign", b"\x7fELF\x02\x01\x01\0\0\n", 0o755);
+        let here = dir.path().canonicalize().unwrap();
+        for program in ["bin dir/script", "script"] {
+            let mut command = Command::new(program);
+            command
+                .args(["one two", "-x"])
+                .env("PATH", "missing:bin dir")
+                .env("KEPT", "kept")
+                .env_remove("GONE")
+                .current_dir(&here);
+            let mut shell = by_shell(&command).expect(program);
+            assert_eq!(shell.get_program(), "/bin/sh");
+            let output = shell.output().unwrap();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let expected = format!("2 one two kept unset {}\n", here.display());
+            assert_eq!(printed, expected, "{program}: {output:?}");
+            assert_eq!(output.status.code(), Some(5));
+        }
+        for program in ["foreign", "notes", "missing", "bin dir/foreign"] {
+            let mut command = Command::new(program);
+            command.env("PATH", "bin dir").current_dir(&here);
+            assert!(by_shell(&command).is_none(), "{program}");
+        }
+    }
 }
