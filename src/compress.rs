@@ -60,8 +60,8 @@ const FLOOD: usize = 8;
 /// Programs a flood may come from and still be told apart, each by its first
 /// and last line.
 const FLOOD_PROGRAMS: usize = 4;
-/// Share of the budget lines may take because of a phrase or a hint, as a
-/// divisor: each says less than an explicit error and its context.
+/// Share of the budget lines may take because of a phrase, a hint or a rare
+/// number, each, as a divisor: each says less than an explicit error and its context.
 const LEAD_SHARE: usize = 4;
 /// Bytes a line's label takes, roughly, to weigh a line before it has one.
 const LABEL_ROOM: usize = 24;
@@ -807,9 +807,15 @@ fn digits(n: usize) -> usize {
 const TRUNCATED_MARK: &str = " text_truncated bytes=";
 
 impl<'a> Unit<'a> {
-    /// Whether the rest of the unit's tier is filled before it.
+    /// Whether the rest of the unit's tier is filled before it: a phrase goes
+    /// after the explicit errors, and what surrounds the evidence or only
+    /// hints at it goes after a rare number.
     fn late(&self) -> bool {
-        matches!(self.priority, 2 | 3) && self.phrase
+        match self.priority {
+            2 | 3 => self.phrase,
+            1 => !self.anchored,
+            _ => false,
+        }
     }
     /// A unit shown as its label alone (a generated file's summary).
     fn summary(record: &'a Record, label: String, priority: u8) -> Self {
@@ -1063,12 +1069,15 @@ impl Bits {
 /// and their values. A place that takes few values holds a state, and a value
 /// few lines have there is what tells them from the rest: the one `500` among
 /// nine hundred `200`. One that takes many holds a counter, a size or an id.
-/// Times are neither: the hour turning over is not news.
+/// Times are neither: the hour turning over is not news. The rarest come
+/// first, and their lines take at most `room` bytes over all groups: past that
+/// a value stays folded with the others.
 fn odd_numbers(
     views: &[Cow<'_, str>],
     first: &[u32],
     owner: &[u32],
     slots: impl Iterator<Item = (u32, u32)>,
+    mut room: usize,
 ) -> HashMap<u32, Vec<(usize, String)>> {
     /// The values seen at one place, each by a line and its range there with
     /// the number of lines that have it; None once they are too many.
@@ -1092,7 +1101,7 @@ fn odd_numbers(
             (slot, places)
         })
         .collect();
-    let mut odd = HashMap::default();
+    let mut odd: HashMap<u32, Vec<(usize, String)>> = HashMap::default();
     if groups.is_empty() {
         return odd;
     }
@@ -1144,8 +1153,11 @@ fn odd_numbers(
             }
         }
     }
+    // (lines with the value, slot, place, value, bytes of one of the lines)
+    let mut kept: Vec<(u32, u32, usize, String, usize)> = Vec::new();
     for (slot, places) in groups {
-        let mut rare: Vec<(u32, usize, Vec<String>)> = places
+        type Rare = Vec<(u32, String, usize)>;
+        let mut rare: Vec<(u32, usize, Rare)> = places
             .values
             .into_iter()
             .enumerate()
@@ -1157,24 +1169,36 @@ fn odd_numbers(
                 let lines = values.iter().map(|v| v.2).sum();
                 let texts = values
                     .iter()
-                    .map(|&(line, (start, end), _)| {
-                        views[line as usize][start as usize..end as usize].to_owned()
+                    .map(|&(line, (start, end), count)| {
+                        let line = &views[line as usize];
+                        let value = line[start as usize..end as usize].to_owned();
+                        (count, value, line.len().min(TRUNCATED_PREFIX) + LABEL_ROOM)
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Rare>();
                 (!texts.is_empty()).then_some((lines, place, texts))
             })
             .collect();
         // The rarest first, as many as the group may show apart.
         rare.sort();
-        let mut kept = Vec::new();
+        let mut values = 0;
         for (_, place, texts) in rare {
-            if kept.len() + texts.len() <= ODD_VALUES {
-                kept.extend(texts.into_iter().map(|text| (place, text)));
+            if values + texts.len() <= ODD_VALUES {
+                values += texts.len();
+                kept.extend(
+                    texts
+                        .into_iter()
+                        .map(|(count, text, size)| (count, slot, place, text, size)),
+                );
             }
         }
-        if !kept.is_empty() {
-            odd.insert(slot, kept);
-        }
+    }
+    kept.sort();
+    for (_, slot, place, text, size) in kept {
+        let Some(rest) = room.checked_sub(size) else {
+            continue;
+        };
+        room = rest;
+        odd.entry(slot).or_default().push((place, text));
     }
     odd
 }
@@ -1490,6 +1514,7 @@ fn text_units<'a>(
             (!group.exact && group.count >= ODD_MIN_LINES && folds(group))
                 .then_some((slot, group.count))
         }),
+        limit / LEAD_SHARE,
     );
     let odd_from = groups.len() as u32;
     if !odd.is_empty() {
@@ -1706,11 +1731,12 @@ fn text_units<'a>(
             // Where the failure above happened: shown with it, not lost
             // among the locations of a flood of warnings.
             3
+        } else if odd && !context.get(first_line) {
+            // The rare number among similar lines is what the reader is after,
+            // once a failure has its detail.
+            1
         } else if group.count == 1 && mostly_folded && !trivial.get(i) {
             // The rare line among folded noise is what the reader is after.
-            2
-        } else if odd {
-            // So is the rare number among similar lines.
             2
         } else if context.get(first_line) || FRAME.is_match(&views[i]) {
             // A failure's own detail outranks the head and tail padding, which

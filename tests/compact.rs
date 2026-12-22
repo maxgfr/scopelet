@@ -605,6 +605,34 @@ fn odd_numbers_never_flood_the_view_or_crowd_out_a_failure() {
     }
 }
 
+/// Each of many templates with its rare number: together they once took the
+/// room of the one failure's detail.
+#[test]
+fn rare_numbers_of_many_templates_leave_a_failure_its_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let suites = |from: usize| -> String {
+        (from..from + 120)
+            .flat_map(|suite| {
+                (0..12).map(move |shard| {
+                    let retries = usize::from(shard == 5);
+                    let suite = letters(suite);
+                    format!("suite {suite} shard {shard} done, retries {retries}, skipped 0\n")
+                })
+            })
+            .collect()
+    };
+    let failure = "FAIL src/cart.test.ts\n  ● cart › applies the discount\n\n    expect(received).toBe(expected)\n\n    Expected: 90\n    Received: 100\n\n      at Object.toBe (src/cart.test.ts:17:22)\n";
+    let raw = format!("{}{failure}{}", suites(100), suites(300));
+    for profile in [None, Some(Profile::Tests), Some(Profile::Logs)] {
+        let text = anchored(dir.path(), &raw, profile, &[]);
+        for line in ["applies the discount", "Expected: 90", "Received: 100"] {
+            assert!(text.contains(line), "{line:?} missing in:\n{text}");
+        }
+        // Some are still shown, with the room that is left.
+        assert!(text.contains("retries 1"), "{text}");
+    }
+}
+
 #[test]
 fn similar_lines_fold_only_when_the_text_does_not_fit() {
     let dir = tempfile::tempdir().unwrap();

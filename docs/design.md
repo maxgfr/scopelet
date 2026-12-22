@@ -459,8 +459,9 @@ already allows. In a text that does not fit, a number that takes at most eight
 values over ten or more lines of one template is a state, not a counter (a
 status, an exit code, a ready flag): lines where it has a value that at most a
 tenth of them have leave the group, one group per value and at most eight per
-template, and rank with a failure's detail, so nine hundred `200` never stand
-for the one `500`. Times, measurements and counters inside a name do not
+template, and rank right after a failure's detail, the rarest first and a
+quarter of the budget at most, so nine hundred `200` never stand for the one
+`500` and no number of them hides why a test failed. Times, measurements and counters inside a name do not
 count, and a file read or an install keeps its own ranking. When at least 90% of a record's lines (20 or more) sit in
 folded groups, its remaining singletons are promoted ahead of context, because
 the rare line among noise is usually the evidence being looked for. All of
