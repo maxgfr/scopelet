@@ -8,6 +8,8 @@ pub(crate) struct Search {
     set: Option<RegexSet>,
     all: bool,
     context: usize,
+    /// A pattern can match nothing at all (`^$`, `x*`).
+    empty: bool,
 }
 impl Search {
     pub(crate) fn new(
@@ -47,6 +49,7 @@ impl Search {
             None
         };
         Ok(Self {
+            empty: patterns.iter().any(|p| p.is_match("")),
             patterns,
             set,
             all,
@@ -58,6 +61,17 @@ impl Search {
             || self.patterns.iter().any(|p| p.is_match(text)),
             |set| set.is_match(text),
         )
+    }
+    /// Whether a pattern matches this line. Behind its terminator there is
+    /// room for an empty match (`^$` after `\n`) which is not in the line.
+    fn line(&self, line: &str) -> bool {
+        let body = crate::clean::body(line).len();
+        self.any(line)
+            && (!self.empty
+                || self
+                    .patterns
+                    .iter()
+                    .any(|p| p.find_iter(line).any(|m| m.start() <= body)))
     }
     /// Whether a record with this searchable content is kept.
     pub(crate) fn matches(&self, content: &str) -> bool {
@@ -82,7 +96,7 @@ impl Search {
                 || self
                     .patterns
                     .iter()
-                    .any(|p| p.find_iter(&content).any(|m| m.as_str().contains('\n')))
+                    .any(|p| p.find_iter(&content).any(|m| across_lines(m.as_str())))
             {
                 out.push(r);
                 continue;
@@ -91,7 +105,7 @@ impl Search {
             let lines: Vec<_> = text.split_inclusive('\n').collect();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for (i, line) in lines.iter().enumerate() {
-                if self.any(line) {
+                if self.line(line) {
                     let start = i.saturating_sub(self.context);
                     let end = (i + self.context + 1).min(lines.len());
                     if let Some(last) = spans.last_mut().filter(|last| start <= last.1) {
@@ -102,8 +116,13 @@ impl Search {
                 }
             }
             if spans.is_empty() {
-                r.text = text;
-                out.push(r);
+                // Blank lines matched together (`\n\n`) are in the text; an
+                // empty match behind its last line is not.
+                let found = |p: &Regex| p.find_iter(&text).any(|m| m.start() < text.len());
+                if self.patterns.iter().any(found) {
+                    r.text = text;
+                    out.push(r);
+                }
                 continue;
             }
             for (start, end) in spans {
@@ -118,4 +137,10 @@ impl Search {
         }
         out
     }
+}
+
+/// Whether a match needs more than one line. Blank lines are matched one by
+/// one: `^\s*$` on two of them in a row does not select the whole text.
+fn across_lines(text: &str) -> bool {
+    text.contains('\n') && !text.trim().is_empty()
 }
