@@ -588,6 +588,43 @@ fn failures_that_never_say_error_survive_noise() {
 }
 
 #[test]
+fn lines_that_only_hint_at_a_failure_go_before_ordinary_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let hints = [
+        "cp: /mnt/y: No space left on device",
+        "Connection reset by peer",
+        "Module not found: Can't resolve './missing' in '/app/src'",
+        "x509: certificate signed by unknown authority",
+        "Bad credentials",
+    ];
+    let noise = distinct_lines(3000);
+    let lines: Vec<&str> = noise.lines().collect();
+    let mut raw = String::new();
+    for (block, hint) in lines.chunks(600).zip(hints) {
+        raw += &format!("{}\n{hint}\n", block.join("\n"));
+    }
+    raw += "last line\n";
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    for hint in hints {
+        assert!(text.contains(hint), "{hint:?} missing in:\n{text}");
+    }
+    // They are no outcome: ordinary lines fill the rest of the budget.
+    assert!(text.len() > 3000, "{text}");
+
+    // Any number of them leaves a diagnostic its context.
+    let hints: String = (0..400)
+        .map(|i| format!("{} is missing or unknown\n", letters(i)))
+        .collect();
+    let detail = "error: checksum mismatch\n  expected aa\n  received bb\n  in part cc\n";
+    let raw = format!("{hints}{detail}{hints}");
+    let text = compress(dir.path(), raw.as_bytes(), 1024);
+    assert!(text.contains("error: checksum mismatch"), "{text}");
+    for line in ["expected aa", "received bb", "in part cc"] {
+        assert!(text.contains(line), "{line:?} missing in:\n{text}");
+    }
+}
+
+#[test]
 fn diagnostic_vocabulary_and_frames_survive_noise() {
     let dir = tempfile::tempdir().unwrap();
     let facts = [

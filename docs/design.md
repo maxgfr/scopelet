@@ -473,7 +473,10 @@ diagnostics, the first occurrence of each weak template (`warning`, `warn`,
 `deprecated`) and singleton lines of a mostly folded record; context (three
 lines before and eight after a strong diagnostic, stack frames of JavaScript,
 Python, Java and Go, rustc's `-->` locations, the head three and tail five
-lines); then ordinary lines. A vocabulary word inside a name does not count:
+lines) and lines with a word that only hints at a failure (`Connection reset by
+peer`, `Bad credentials`, `Module not found`), which prose uses too: they go
+before ordinary lines, below every diagnostic and its detail, and limit
+nothing; then ordinary lines. A vocabulary word inside a name does not count:
 a match within a whitespace-delimited token that contains `/` or `::`, or
 ends with a file extension, is a path or an identifier (`src/error.rs`,
 `Error::new`, `failure.py`), not an outcome. Each tier is filled alternately
