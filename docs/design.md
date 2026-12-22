@@ -564,8 +564,11 @@ output is remembered once shown, as a view or raw; a host persisted preview is
 neither replaced nor remembered. A `SessionStart` with source `compact` or
 `clear` forgets what was shown (a clear also drops the anchors). Only exact
 identity counts: two runs that differ in a timing or a thread id are two
-outputs. Codex and OpenCode, which signal no compaction, get no repeat
-references. A repeat is journaled with the bytes it saved. An earlier
+outputs. Codex and OpenCode get no repeat references. Codex does signal a
+compaction (`SessionStart` with source `compact`, before the next model
+request; the hook clears its state on it as above), but its hook rewrites a
+command before it runs and never sees the output. OpenCode's plugin passes no
+compaction on. A repeat is journaled with the bytes it saved. An earlier
 bare-mode marker is read as that mode.
 
 **Loop notes (Claude Code).** A turn runs from one prompt to the next; a
@@ -597,8 +600,9 @@ log is never counted. The journal records the note's program and profile
 (`kind: loop`), never its text; `stats` reports `loop_notes` and
 `loop_notes_by_program`. `SCOPELET_LOOPGUARD=0` and mode off disable it.
 This is the deterministic part of a failure-loop guard: no model judges the
-turn. Codex and OpenCode have no channel for context within a turn, so they
-get no note.
+turn. Codex and OpenCode get no note: on Codex only `PreToolUse` is installed,
+which runs before the output exists (its `PostToolUse` could add context but not
+replace the output with a view), and OpenCode's plugin has no such channel.
 
 **Relevance anchors.** On `UserPromptSubmit`, the prompt's quoted text, paths
 and file names, snake_case and CamelCase identifiers and error codes (3 to 64
