@@ -147,9 +147,6 @@ impl Search {
     /// it. Only for a text without any match of its own: what a pattern finds
     /// in the source's bytes never depends on how the source is shown.
     fn shown_json(&self, record: &Record) -> Vec<Record> {
-        let Some(json) = crate::shown_json::Shown::of(&record.text) else {
-            return Vec::new();
-        };
         let lines: Vec<_> = record.text.split_inclusive('\n').collect();
         let starts: Vec<usize> = lines
             .iter()
@@ -160,20 +157,18 @@ impl Search {
             })
             .collect();
         let line = |offset: usize| starts.partition_point(|&s| s <= offset).saturating_sub(1);
-        let mut found: Vec<(usize, usize)> = self
-            .patterns
-            .iter()
-            .flat_map(|p| p.find_iter(&json.text))
-            .filter(|m| !m.is_empty())
-            .map(|m| {
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        crate::shown_json::Shown::parts(&record.text, |start, json| {
+            let matches = self.patterns.iter().flat_map(|p| p.find_iter(&json.text));
+            found.extend(matches.filter(|m| !m.is_empty()).map(|m| {
                 let (first, last) = json.source(m.range());
-                let end = line(last) + self.context + 1;
+                let end = line(start + last) + self.context + 1;
                 (
-                    line(first).saturating_sub(self.context),
+                    line(start + first).saturating_sub(self.context),
                     end.min(lines.len()),
                 )
-            })
-            .collect();
+            }));
+        });
         found.sort_unstable();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for (start, end) in found {

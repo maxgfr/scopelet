@@ -6,10 +6,15 @@
 //! what it says is.
 use serde_json::{Number, Value};
 
-/// Longest original rewritten. The copy and its tokens take up to twenty times
+/// Longest value rewritten. The copy and its tokens take up to twenty times
 /// the source, and a search must not need more memory than the command whose
 /// output it reads; a longer one is searched as it is written, no more.
 pub(crate) const MAX_SOURCE: usize = 4 << 20;
+/// Lines of JSON rewritten together in an original longer than that.
+const PART: usize = 1 << 20;
+
+/// How far a `Shown` goes: the length of its text, and its number of tokens.
+type End = (usize, usize);
 
 /// A rewritten document (or one document per line) and, for each of its
 /// tokens in order, where it starts there and in the source.
@@ -28,15 +33,51 @@ impl Shown {
         }
         let mut shown = Self::default();
         if serde_json::from_str::<serde::de::IgnoredAny>(source).is_ok() {
-            Reader { source, at: 0 }.value(&mut shown)?;
+            Reader::new(source, 0).value(&mut shown)?;
             return Some(shown);
         }
+        Self::lines(source)
+    }
+
+    /// Hand `each` the original in as many parts as its length asks for, with
+    /// the offset where each starts: whole up to `MAX_SOURCE`, or else by lines
+    /// of JSON, without those that are longer.
+    pub(crate) fn parts(source: &str, mut each: impl FnMut(usize, Self)) {
+        if source.len() <= MAX_SOURCE {
+            if let Some(shown) = Self::of(source) {
+                each(0, shown);
+            }
+            return;
+        }
+        if !source.trim_start().starts_with(['{', '[']) {
+            return;
+        }
+        let mut part = |range: std::ops::Range<usize>| {
+            if range.len() <= MAX_SOURCE
+                && let Some(shown) = Self::lines(&source[range.clone()])
+            {
+                each(range.start, shown);
+            }
+        };
+        let (mut start, mut end) = (0, 0);
+        for line in source.split_inclusive('\n') {
+            if end > start && end - start + line.len() > PART {
+                part(start..end);
+                start = end;
+            }
+            end += line.len();
+        }
+        part(start..end);
+    }
+
+    /// The lines of `source` that are JSON, None without any.
+    fn lines(source: &str) -> Option<Self> {
+        let mut shown = Self::default();
         let mut start = 0;
         for line in source.split_inclusive('\n') {
             // The parser bounds how deep a value nests before it is read here.
             if serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok() {
-                let mut reader = Reader { source, at: start };
-                reader.value(&mut shown)?;
+                Reader::new(source, start).value(&mut shown)?;
                 shown.text.push('\n');
             }
             start += line.len();
@@ -62,11 +103,18 @@ impl Shown {
         self.text.push_str(text);
     }
 
-    fn append(&mut self, other: &Self) {
+    /// Where the next thing written goes.
+    fn end(&self) -> End {
+        (self.text.len(), self.tokens.len())
+    }
+
+    /// Append what `other` holds from one of its ends to another.
+    fn append(&mut self, other: &Self, from: End, to: End) {
         let base = self.text.len();
+        let tokens = other.tokens[from.1..to.1].iter();
         self.tokens
-            .extend(other.tokens.iter().map(|&(shown, at)| (base + shown, at)));
-        self.text.push_str(&other.text);
+            .extend(tokens.map(|&(shown, at)| (base + shown - from.0, at)));
+        self.text.push_str(&other.text[from.0..to.0]);
     }
 }
 
@@ -74,9 +122,20 @@ impl Shown {
 struct Reader<'s> {
     source: &'s str,
     at: usize,
+    /// The entries of the object being sorted, one buffer for them all: a copy
+    /// per level of nesting would take that many times the memory.
+    unsorted: Shown,
 }
 
-impl Reader<'_> {
+impl<'s> Reader<'s> {
+    fn new(source: &'s str, at: usize) -> Self {
+        Self {
+            source,
+            at,
+            unsorted: Shown::default(),
+        }
+    }
+
     fn peek(&mut self) -> Option<u8> {
         let rest = &self.source.as_bytes()[self.at..];
         self.at += rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
@@ -105,7 +164,10 @@ impl Reader<'_> {
         match self.peek()? {
             b'{' => {
                 self.at += 1;
-                let mut entries: Vec<(String, Shown)> = Vec::new();
+                shown.token("{", start);
+                let first = shown.end();
+                // The keys, and where each entry starts and ends in `shown`.
+                let mut entries: Vec<(String, End, End)> = Vec::new();
                 while self.peek()? != b'}' {
                     if self.peek()? == b',' {
                         self.at += 1;
@@ -116,23 +178,33 @@ impl Reader<'_> {
                     self.at = end;
                     self.peek()?;
                     self.at += 1; // the colon
-                    let mut entry = Shown::default();
-                    entry.token(&Value::from(key.as_str()).to_string(), key_at);
-                    entry.text.push(':');
-                    self.value(&mut entry)?;
-                    entries.push((key, entry));
-                }
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                // Of a repeated key a record has the last value only.
-                entries.reverse();
-                entries.dedup_by(|a, b| a.0 == b.0);
-                entries.reverse();
-                shown.token("{", start);
-                for (i, (_, entry)) in entries.iter().enumerate() {
-                    if i > 0 {
+                    if !entries.is_empty() {
                         shown.text.push(',');
                     }
-                    shown.append(entry);
+                    let from = shown.end();
+                    shown.token(&Value::from(key.as_str()).to_string(), key_at);
+                    shown.text.push(':');
+                    self.value(shown)?;
+                    entries.push((key, from, shown.end()));
+                }
+                if !entries.is_sorted_by(|a, b| a.0 < b.0) {
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    // Of a repeated key a record has the last value only.
+                    entries.reverse();
+                    entries.dedup_by(|a, b| a.0 == b.0);
+                    entries.reverse();
+                    self.unsorted.text.clear();
+                    self.unsorted.tokens.clear();
+                    self.unsorted.append(shown, first, shown.end());
+                    shown.text.truncate(first.0);
+                    shown.tokens.truncate(first.1);
+                    let from_first = |at: End| (at.0 - first.0, at.1 - first.1);
+                    for (i, (_, from, to)) in entries.iter().enumerate() {
+                        if i > 0 {
+                            shown.text.push(',');
+                        }
+                        shown.append(&self.unsorted, from_first(*from), from_first(*to));
+                    }
                 }
                 shown.token("}", self.at);
                 self.at += 1;
@@ -199,5 +271,52 @@ mod tests {
         let long = |length: usize| format!("[1{}]", " ".repeat(length - 3));
         assert_eq!(Shown::of(&long(MAX_SOURCE)).unwrap().text, "[1]");
         assert!(Shown::of(&long(MAX_SOURCE + 1)).is_none());
+    }
+
+    #[test]
+    fn a_long_original_is_read_by_its_lines_of_json() {
+        let record = |i: usize| format!("{{\"b\": {i}, \"a\": \"{}\"}}\n", "x".repeat(1000));
+        let mut source: String = (0..5000).map(record).collect();
+        // Too long to be rewritten, between lines that are not.
+        let long = format!("[1{}]\n", " ".repeat(MAX_SOURCE));
+        source.push_str(&long);
+        source.push_str("{\"d\": 1, \"c\": 2}\n");
+        assert!(source.len() > 2 * MAX_SOURCE);
+        let mut count = 0;
+        let mut found = Vec::new();
+        Shown::parts(&source, |start, shown| {
+            count += shown.text.lines().count();
+            assert!(shown.text.len() <= PART);
+            for needle in ["\"b\":4999}", "{\"c\":2,\"d\":1}"] {
+                if let Some(at) = shown.text.find(needle) {
+                    let (first, last) = shown.source(at..at + needle.len());
+                    found.push((start + first, start + last));
+                }
+            }
+        });
+        assert_eq!(count, 5001);
+        let [(b, _), (_, end)] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert!(source[b..].starts_with("\"b\": 4999"));
+        assert_eq!(end, source.len() - 2);
+        Shown::parts(&long, |_, _| panic!("one long line"));
+    }
+
+    #[test]
+    fn nested_objects_are_sorted_at_every_level() {
+        let mut source = r#"{"b": [3, {"d": 4, "c": 5}], "a": 1}"#.to_owned();
+        for _ in 0..60 {
+            source = format!(
+                r#"{{"z": 0, "m": {source}, "a": [{source_len}], "m2": 1}}"#,
+                source_len = source.len()
+            );
+        }
+        let value: Value = serde_json::from_str(&source).unwrap();
+        let shown = Shown::of(&source).unwrap();
+        assert_eq!(shown.text, value.to_string());
+        let at = shown.text.find("\"c\":5").unwrap();
+        let (first, last) = shown.source(at..at + 5);
+        assert_eq!(&source[first..=last], "\"c\": 5");
     }
 }
