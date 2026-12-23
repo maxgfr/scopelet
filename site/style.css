@@ -131,6 +131,7 @@ td.n b { color: var(--accent); }
 .fine { color: var(--muted); font-size: 15px; }
 
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; align-items: start; }
+.two > * { min-width: 0; }
 .term { background: var(--code-bg); border-radius: 12px; border: 1px solid var(--line); }
 .term code { font-size: 13.5px; }
 .term .p { color: var(--code-muted); user-select: none; }
