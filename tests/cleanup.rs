@@ -207,6 +207,22 @@ fn the_daily_cleanup_leaves_a_foreign_file_of_its_index_name() {
     }
 }
 
+/// One of its own that a full disk cut short starts over.
+#[test]
+fn the_daily_cleanup_repairs_a_truncated_index() {
+    let home = Home::new();
+    let index = home.path("cache/clean-index");
+    let store = Store::open(Some(home.path("cache"))).unwrap();
+    store.put_json(&json!({"schema_version":1,"scan_complete":true,"examined":0,"skipped":{},"notes":[],"snapshots":[],"records":[]})).unwrap();
+    home.clean(true);
+    let whole = fs::read(&index).unwrap();
+    for cut in [0, 20, whole.len() - 1] {
+        write_aged(&index, &whole[..cut]);
+        home.clean(true);
+        assert_eq!(fs::read(&index).unwrap(), whole, "cut at {cut}");
+    }
+}
+
 /// A view in use is read by one daily pass and not again: the second here
 /// could not read it, and still knows which originals it names.
 #[cfg(unix)]

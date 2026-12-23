@@ -302,12 +302,28 @@ struct CleanIndex {
 }
 
 impl CleanIndex {
-    /// None when a file of that name is not one: it is left alone.
+    /// None when a file of that name is not one: it is left alone. One cut
+    /// short (a full disk, before the write was checked) starts over.
     fn read(root: &Path) -> Option<Self> {
         let path = root.join(CLEAN_INDEX);
         match fs::symlink_metadata(&path) {
             Ok(found) if !found.is_file() => None,
-            Ok(_) => serde_json::from_slice(&read_bounded(&path, MAX_STORE_FILE).ok()?).ok(),
+            Ok(_) => {
+                let bytes = read_bounded(&path, MAX_STORE_FILE).ok()?;
+                match serde_json::from_slice(&bytes) {
+                    Ok(index) => Some(index),
+                    Err(error)
+                        if error.is_eof()
+                            && (bytes.is_empty() || bytes.starts_with(br#"{"artifacts":{"#)) =>
+                    {
+                        Some(Self {
+                            changed: true,
+                            ..Self::default()
+                        })
+                    }
+                    Err(_) => None,
+                }
+            }
             Err(_) => Some(Self::default()),
         }
     }
@@ -321,7 +337,10 @@ impl CleanIndex {
                 .prefix(TEMP_PREFIX)
                 .rand_bytes(12)
                 .tempfile_in(root)?;
-            serde_json::to_writer(BufWriter::new(temp.as_file_mut()), self)?;
+            let mut out = BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer(&mut out, self)?;
+            out.flush()?;
+            drop(out);
             temp.persist(root.join(CLEAN_INDEX))?;
             Ok(())
         };
@@ -1016,6 +1035,7 @@ impl Store {
             }
         }
         let mut read = false;
+        let mut unread = false;
         for (name, mut item) in surviving {
             if limits.until.is_some() && index.artifacts.contains_key(&name) {
                 item.blobs = index.artifacts.get(&name).cloned();
@@ -1023,6 +1043,7 @@ impl Store {
                 && limits.until.is_some_and(|(reading, _)| past(reading))
             {
                 // Its turn comes in a later pass.
+                unread = true;
             } else {
                 let Ok(bytes) = read_bounded(&item.path, MAX_STORE_FILE) else {
                     unknown += 1;
@@ -1105,7 +1126,11 @@ impl Store {
         // Artifacts that cannot be evicted, being unreadable, still count
         // against the limit.
         let mut total: u64 = report.kept_bytes + kept.iter().map(|k| k.bytes).sum::<u64>();
-        if let Some(limit) = max_size {
+        // While views are still to be read no original can go, and removing views
+        // alone would take far more of them than the size asks for: it waits for
+        // the pass that has read them all.
+        let postponed = persistent && unread;
+        if let Some(limit) = max_size.filter(|_| !postponed) {
             // Least recently used first. An original still named by a kept
             // artifact, or that one not read may name, waits until it goes.
             kept.sort_by_key(|k| k.modified);
