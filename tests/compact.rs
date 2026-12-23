@@ -685,6 +685,27 @@ fn a_few_lines_that_count_no_failure_are_all_shown() {
     }
 }
 
+/// However many they are, those with another count beside it are not said to be
+/// like the line without any.
+#[test]
+fn a_line_that_counts_nothing_does_not_speak_for_one_that_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for word in ["timed out", "crashed", "unreachable"] {
+        let line = |i: usize| {
+            let bad = if i % 5 == 2 { i / 5 + 1 } else { 0 };
+            format!(
+                "suite {i}: {} passed, 0 failed, {bad} {word}\n",
+                60 + i % 40
+            )
+        };
+        let suites: String = (1..=200).map(line).collect();
+        let raw = format!("{}summary:\n{suites}", distinct_lines(900));
+        let output = compress(dir.path(), raw.as_bytes(), 4096);
+        assert!(output.contains(&line(2)), "{word}:\n{output}");
+        assert!(output.contains("similar=40"), "{word}:\n{output}");
+    }
+}
+
 /// The same with more lines, and more values than a template shows apart.
 #[test]
 fn many_values_after_a_zero_are_not_folded_behind_it() {

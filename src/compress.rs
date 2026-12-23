@@ -215,6 +215,34 @@ fn counts_nothing(line: &str, at: std::ops::Range<usize>) -> bool {
     count.is_some_and(|count| AFTER_COUNT.is_match(count.trim_start()))
 }
 
+/// Add to `key` which whole numbers of the line are zero.
+fn zero_counts_into(line: &str, key: &mut String) {
+    let bytes = line.as_bytes();
+    let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    // Part of a name (`host-3`, `x86`), a duration (`0.35s`) or a time (`12:00`).
+    let named = |at: usize| {
+        let byte = bytes.get(at);
+        byte.is_some_and(|b| b.is_ascii_alphabetic() || b"_-".contains(b))
+    };
+    let joins = |at: usize| bytes.get(at).is_some_and(|b| b".:".contains(b));
+    key.push('\0');
+    let mut at = 0;
+    while at < bytes.len() {
+        let run = (at..bytes.len()).take_while(|&i| digit(i)).count();
+        if run == 0 {
+            at += 1;
+            continue;
+        }
+        let end = at + run;
+        let before = at > 0 && (named(at - 1) || joins(at - 1) && at > 1 && digit(at - 2));
+        if !before && !named(end) && !(joins(end) && digit(end + 1)) {
+            let zero = bytes[at..end].iter().all(|&b| b == b'0');
+            key.push(if zero { '0' } else { '1' });
+        }
+        at = end;
+    }
+}
+
 /// The first words of the line for which `diagnostic` holds.
 fn outcome<'t>(pattern: &regex::Regex, line: &'t str) -> Option<&'t str> {
     reported(pattern, line).ok()
@@ -1647,6 +1675,11 @@ fn text_units<'a>(
             slot
         } else {
             clean::template_into(view, &mut key);
+            if zeros.get(i) {
+                // `0 failed, 0 timed out` does not speak for `0 failed, 7 timed
+                // out`: which counts are none is part of the shape.
+                zero_counts_into(view, &mut key);
+            }
             let slot = match by_template.get(key.as_str()) {
                 Some(&slot) => slot,
                 None => {
