@@ -21,7 +21,7 @@
   <a href="#exact-queries">Queries</a> ·
   <a href="#what-gets-compressed">Scope</a> ·
   <a href="docs/design.md">Contracts</a> ·
-  <a href="https://maxgfr.github.io/scopelet/">Website</a>
+  <a href="https://scopelet.maxgfr.fr/">Website</a>
 </p>
 
 ---
