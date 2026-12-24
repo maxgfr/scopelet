@@ -707,6 +707,15 @@ fn automatic_with<'a>(
             Parsed::Jsonl(_) => false,
         };
     let format = parsed.format();
+    // What `view` refuses below, before each item takes a record's memory.
+    if let Parsed::Json(serde_json::Value::Array(items)) = &parsed
+        && files.len() < 2
+    {
+        ensure!(
+            items.len() <= AUTO_MAX_LINES,
+            "compact input exceeds {AUTO_MAX_LINES} units; use an explicit query"
+        );
+    }
     let data = Dataset {
         records: parsed.records("input", String::new()),
         notes: vec![SUPPLIED.into()],
