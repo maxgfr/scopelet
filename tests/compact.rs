@@ -2960,6 +2960,44 @@ fn lockfile_and_generated_diffs_become_one_counted_line() {
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
 }
 
+/// `git log -p`: a lockfile that several commits changed kept the line of the
+/// first one, with its counts, and nothing said that the others touched it.
+#[test]
+fn a_lockfile_changed_by_several_commits_is_counted_for_all_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = String::new();
+    for c in 1..=12 {
+        let lock: Vec<String> = (0..20 + c)
+            .map(|i| format!("+{} {c}", letters(i)))
+            .collect();
+        raw += &format!(
+            "commit {c:040x}\nAuthor: A <a@example.com>\n\n    Bump {}\n\n",
+            letters(c)
+        );
+        raw += &diff_file("Cargo.lock", &lock);
+    }
+    let at = |n: usize| {
+        raw.lines()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("diff"))
+            .nth(n)
+            .unwrap()
+            .0
+            + 1
+    };
+    let added: usize = (1..=12).map(|c| 20 + c).sum();
+    for profile in [None, Some(Profile::Git)] {
+        let text = anchored(dir.path(), &raw, profile, &[]);
+        let line = format!(
+            "\n{} repeat=12 last={} file=Cargo.lock changed=+{added}/-0 omitted\n",
+            at(0),
+            at(11)
+        );
+        assert!(text.contains(&line), "{line:?} missing in:\n{text}");
+        assert_eq!(original(dir.path(), &text), raw.as_bytes());
+    }
+}
+
 /// A line of a command's output that a diff above it holds as well, as
 /// context or in a lockfile: the repetition was looked up in a group the
 /// diff's line never had, a panic that left the output as it was.

@@ -1992,23 +1992,25 @@ fn text_units<'a>(
         unit.passed = passed.get(i);
         unit.phrase = strong.get(i) && phrases.get(i) && !context.get(i);
         if let Some(section) = generated.get(&i) {
-            let source = if bare {
-                String::new()
+            let mut label = String::new();
+            let (mut added, mut removed) = (section.added, section.removed);
+            if count == 1 {
+                Label::Line(a).write(&record.source, bare, &mut label);
+                label.push_str(&format!("-{}", base + section.end - 1));
             } else {
-                format!("{}:", record.source)
-            };
-            unit = Unit::summary(
-                record,
-                format!(
-                    "{source}{}-{} file={} changed=+{}/-{} omitted",
-                    base + i,
-                    base + section.end - 1,
-                    section.path,
-                    section.added,
-                    section.removed
-                ),
-                priority,
-            );
+                // Its header folded: the commits that changed the file share
+                // one line, which counts what they all changed.
+                (added, removed) = (first_line..=last)
+                    .filter(|&k| owner[k] as usize == slot)
+                    .filter_map(|k| generated.get(&k))
+                    .fold((0, 0), |(a, r), s| (a + s.added, r + s.removed));
+                unit.label.write(&record.source, bare, &mut label);
+            }
+            label.push_str(&format!(
+                " file={} changed=+{added}/-{removed} omitted",
+                section.path
+            ));
+            unit = Unit::summary(record, label, priority);
         } else if kind.install && INSTALL_SUMMARY.is_match(unit.line.as_deref().unwrap_or("")) {
             // What was installed is the outcome, whatever its position.
             unit.priority = unit.priority.max(3);

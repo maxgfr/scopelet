@@ -629,7 +629,9 @@ lockfile (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
 `poetry.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`, `composer.lock`) or a
 minified or map file (`*.min.js`, `*.min.css`, `*.map`) becomes one line,
 `a-b file=PATH changed=+A/-D omitted`; its lines lose change protection and
-count as omitted. A hunk holds the lines its `@@` header announces: what follows
+count as omitted. When several commits of a `git log -p` change it, one line
+counts them all: `a repeat=n last=b file=PATH changed=+A/-D omitted`, with the
+sums of their changes. A hunk holds the lines its `@@` header announces: what follows
 them, whatever its indentation, was printed by another command and is neither
 part of the diff nor hidden with a lockfile's. One that holds fewer (a diff cut
 by `head`, then another command's output) ends before a line that reports a
