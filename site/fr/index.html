@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Scopelet : réduire les logs lus par Claude Code et Codex</title>
+<meta name="description" content="Scopelet raccourcit les longues sorties de tests et de commandes avant que l’agent de code les lise. Les erreurs d’abord, l’original reste sur le disque.">
+<link rel="canonical" href="https://scopelet.maxgfr.fr/fr/">
+<link rel="alternate" hreflang="en" href="https://scopelet.maxgfr.fr/">
+<link rel="alternate" hreflang="fr" href="https://scopelet.maxgfr.fr/fr/">
+<link rel="alternate" hreflang="x-default" href="https://scopelet.maxgfr.fr/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Scopelet">
+<meta property="og:title" content="Scopelet : réduire les logs lus par Claude Code et Codex">
+<meta property="og:description" content="Scopelet raccourcit les longues sorties de tests et de commandes avant que l’agent de code les lise. Les erreurs d’abord, l’original reste sur le disque.">
+<meta property="og:url" content="https://scopelet.maxgfr.fr/fr/">
+<meta property="og:image" content="https://scopelet.maxgfr.fr/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:locale" content="fr_FR">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Scopelet","url":"https://scopelet.maxgfr.fr/","description":"Scopelet raccourcit les longues sorties de tests et de commandes avant que l’agent de code les lise. Les erreurs d’abord, l’original reste sur le disque.","image":"https://scopelet.maxgfr.fr/og.png","applicationCategory":"DeveloperApplication","operatingSystem":"Any","inLanguage":["en"],"isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"EUR"},"sameAs":"https://github.com/maxgfr/scopelet","author":{"@type":"Person","name":"Maxime Golfier","url":"https://maxgfr.fr/"}}</script>
+<link rel="icon" href="../favicon.svg">
+<style>
+:root{color-scheme:light dark;--accent:#163b36;--bg:#fff;--fg:#17181c;--soft:#5a5d66;--line:#e3e4e8}
+@media (prefers-color-scheme:dark){:root{--accent:color-mix(in oklab,#163b36 45%,#fff);--bg:#121317;--fg:#eceded;--soft:#a5a8b1;--line:#2b2d34}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:1.0625rem/1.6 system-ui,sans-serif}
+main,header,footer{max-width:42rem;margin:0 auto;padding:0 1.25rem}header{display:flex;align-items:center;gap:.75rem;padding-top:2rem}
+header img{width:2.5rem;height:2.5rem;border-radius:.5rem}header a.name{color:inherit;font-weight:600;text-decoration:none}header a.lang{margin-left:auto}
+h1{font-size:clamp(1.75rem,1.3rem + 2vw,2.5rem);line-height:1.15;letter-spacing:-.02em;margin:2.5rem 0 1rem;text-wrap:balance}
+h2{font-size:1.25rem;line-height:1.3;margin:2.5rem 0 .5rem}h3{font-size:1.0625rem;margin:1.25rem 0 .25rem}p{margin:.5rem 0;text-wrap:pretty}ul{padding-left:1.25rem}li{margin:.25rem 0}
+a{color:var(--accent);text-underline-offset:.2em}a:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.25rem}
+a.open{display:inline-block;margin:1.25rem 0;padding:.75rem 1.25rem;border-radius:.625rem;background:var(--accent);color:var(--bg);font-weight:600;text-decoration:none}
+footer{margin-top:3rem;padding-top:1.25rem;padding-bottom:3rem;border-top:1px solid var(--line);color:var(--soft)}
+code{font-size:.9em;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header><img src="../favicon.svg" alt="" width="40" height="40"><a class="name" href="../">Scopelet</a><a class="lang" hreflang="en" lang="en" href="../">In English</a></header>
+<main>
+<h1>Ne montrer à l’agent que la partie utile d’un long log</h1>
+<p>Quand un agent de code lance vos tests, il lit tout ce qui s’affiche, y compris des centaines de lignes « PASS ». Scopelet se place entre la commande et le modèle : il garde les échecs et leur emplacement, compte les répétitions, et laisse le texte complet sur votre disque.</p>
+<p>Il fonctionne avec Claude Code, Codex et OpenCode. C’est un programme pour macOS et Linux, documenté en anglais.</p>
+<p><a class="open" href="../">Voir Scopelet (en anglais)</a></p>
+<h2>Un exemple</h2>
+<p>Une suite Jest affiche 481 résultats, dont un échec. La sortie pèse 17 549 octets. L’agent en lit 542 : l’échec avec la valeur attendue, la valeur reçue et la ligne concernée, puis une ligne qui dit que 480 tests sont passés.</p>
+<p>La première ligne annonce ce qui a été laissé de côté. L’agent peut alors demander un passage exact, avec <code>scopelet expand</code>, au lieu de croire qu’il a tout vu.</p>
+<h2>Ce qu’il ne touche pas</h2>
+<ul>
+<li>Les petites sorties, jusqu’à 2 Kio pour une commande ordinaire.</li>
+<li>Celles où le gain serait trop faible : il faut économiser au moins 20 % et 512 octets.</li>
+<li>Les réponses des outils MCP.</li>
+<li>Tout, en cas de panne : si Scopelet échoue, l’agent reçoit la sortie d’origine.</li>
+</ul>
+<h2>Combien on y gagne</h2>
+<p>La réduction d’un log ne donne pas celle de la facture. Sur 192 sessions Claude Code payantes, avec et sans Scopelet, le coût moyen a baissé de 9 %, avec autant de tâches réussies des deux côtés. C’était en novembre 2026, avec le modèle Haiku et des tâches fabriquées pour le test. Mesurez sur vos projets avant de retenir un pourcentage.</p>
+<h2>Vos données</h2>
+<p>Tout se passe sur votre ordinateur. Scopelet n’appelle aucun autre modèle, ne demande pas de clé et n’intercepte pas les échanges avec l’API. Son journal note le nom des programmes et la taille des sorties, jamais leur contenu. Les textes complets sont gardés dans un dossier local.</p>
+<h2>Installation</h2>
+<p>Avec Homebrew : <code>brew install maxgfr/tap/scopelet</code>, puis <code>scopelet install --agent all</code>. Il est aussi proposé comme skill, à installer avec <code>npx skills add</code>, qui demande Node.js 22.20 ou plus récent. Relancez ensuite vos sessions. Dans Codex, il faut encore approuver les nouveaux hooks avec <code>/hooks</code>.</p>
+<h2>Questions</h2>
+<h3>L’agent risque-t-il de rater une information ?</h3>
+<p>Un extrait reste un extrait. Les erreurs, les premières et les dernières lignes sont gardées, chaque coupe est signalée, et l’original peut être relu en entier.</p>
+<h3>Comment l’arrêter ?</h3>
+<p><code>scopelet mode off</code> le met en pause. <code>scopelet uninstall --agent all</code> l’enlève.</p>
+<h3>Existe-t-il pour Windows ?</h3>
+<p>Non, pas en version native.</p>
+<h3>Est-ce gratuit ?</h3>
+<p>Oui, sous licence MIT.</p>
+</main>
+<footer>
+<p><a href="https://github.com/maxgfr/scopelet">Code source sur GitHub</a>. Fait par <a href="https://maxgfr.fr/">Maxime Golfier</a>.</p>
+<p>Autres apps : <a href="https://harn.maxgfr.fr/">harn</a>, <a href="https://codeindex.maxgfr.fr/">codeindex</a>.</p>
+</footer>
+</body>
+</html>
