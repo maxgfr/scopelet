@@ -248,14 +248,14 @@ and the fixtures are pinned by SHA-256 in `tests/content_gate.rs`.
 
 <!-- speed-table:start -->
 Median over 30 runs, cold application cache, macOS arm64, Scopelet
-1.3.2, measured by `bench/publish.py` on the binary that shipped.
+1.3.3, measured by `bench/publish.py` on the binary that shipped.
 
 | Operation | Median |
 | --- | ---: |
-| Compress a 136 KB log | **12 ms** |
-| Compress a 3 MB log | **27 ms** |
-| Repository query over 400 files | **18 ms** |
-| Compress a 32 MiB stream | **66 ms** |
+| Compress a 136 KB log | **13 ms** |
+| Compress a 3 MB log | **25 ms** |
+| Repository query over 400 files | **15 ms** |
+| Compress a 32 MiB stream | **58 ms** |
 <!-- speed-table:end -->
 
 These figures are replaced on every release: `bench/publish.py` measures the
@@ -325,7 +325,7 @@ scopelet run --auto -- npm test
 For a standalone `scopelet` command, install with **Rust 1.88+**:
 
 ```sh
-cargo install --git https://github.com/maxgfr/scopelet --tag v1.3.2 --locked
+cargo install --git https://github.com/maxgfr/scopelet --tag v1.3.3 --locked
 ```
 
 Without Cargo, replace `scopelet` with

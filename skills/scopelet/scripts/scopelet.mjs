@@ -6,7 +6,7 @@ import { homedir, constants } from 'node:os';
 import { accessSync, statSync, constants as files } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
-const version = '1.3.2';
+const version = '1.3.3';
 // The SHA-256 of this version's release binaries, written here when the
 // release is cut (`scripts/release_checksums.py`). This file reaches the user
 // through the skill, apart from the release: a binary replaced on the
@@ -14,10 +14,10 @@ const version = '1.3.2';
 // release; the release's own SHA256SUMS is then asked instead.
 // pinned-checksums:start
 const pinned = {
-  'aarch64-apple-darwin': '89ae41c4035f4ec5f5f662ba8796a2d800f4058162679a2ba3477fe802afd316',
-  'x86_64-apple-darwin': 'b750004deb65dc066e17caa09d980d884d3f780deeea44132c01c56518b03d17',
-  'aarch64-unknown-linux-gnu': 'd2afc2fd83bbd95836dad5d17a28e73533f6eacdd0cb6994b91296c7441fdc1a',
-  'x86_64-unknown-linux-gnu': '36014ee3a09551306202088ee580383d27acc69f4d8b6c3787020afa0315f973',
+  'aarch64-apple-darwin': '4ddc6b462b366d9a21591c82a06a6b5f15cc84a3ade554120223eb685a5ff342',
+  'x86_64-apple-darwin': '38953ade966dc670d6eccebaf0eb9224ce853dc8ec3935951742db9a4503246e',
+  'aarch64-unknown-linux-gnu': 'ac9609e4033be6b1d74237f0eee51b8feaf8eaa95bb3e2bf8d013e6144781fb7',
+  'x86_64-unknown-linux-gnu': '6081f6ce993114ee30e196079e93fbc64ddfbaef5948c7f56b9ab63d65e20971',
 };
 // pinned-checksums:end
 const targets = { 'darwin-arm64': 'aarch64-apple-darwin', 'darwin-x64': 'x86_64-apple-darwin',
