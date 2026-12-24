@@ -222,6 +222,32 @@ fn command_lines_are_classified_and_wrappers_found_by_words() {
     assert!(invokes_wrapper("node $SKILL/scripts/scopelet.mjs doctor"));
 }
 
+/// The output of `scopelet expand` was compressed a second time, or replaced by
+/// "already shown", when a comment or an escaped quote came before it.
+#[test]
+fn a_comment_or_an_escaped_quote_hides_no_command() {
+    for command in [
+        "# Let's see the original\nscopelet expand last",
+        "cargo test | tail # it's long\nscopelet expand last",
+        "echo \"say \\\"hi\\\" now\"; scopelet expand last",
+        "echo \"a\\\"b\"; scopelet expand last",
+        "echo \"a\\\\\"; scopelet expand last",
+    ] {
+        assert!(invokes_wrapper(command), "{command}");
+    }
+    for command in [
+        "echo hi # \nls $X; # scopelet expand last",
+        "echo $X a#b; echo '# scopelet'",
+        "echo \"\\\"; scopelet expand last\" $X",
+    ] {
+        assert!(!invokes_wrapper(command), "{command}");
+    }
+    assert_eq!(
+        classify_lenient("# Let's run the tests\ncargo test"),
+        Some(Profile::Tests)
+    );
+}
+
 #[test]
 fn hosts_that_compress_afterwards_classify_composed_reads_leniently() {
     for command in [

@@ -225,13 +225,22 @@ pub(crate) fn lenient_commands(command: &str) -> Vec<Vec<String>> {
             ' ' | '\t' => finish(&mut words, &mut word, &mut started),
             '\'' | '"' => {
                 started = true;
-                for inner in chars.by_ref() {
+                while let Some(inner) = chars.next() {
                     if inner == c {
                         break;
                     }
-                    word.push(inner);
+                    // Between double quotes `\"` is a character, not the end.
+                    match (c, inner, chars.peek()) {
+                        ('"', '\\', Some(&next)) if matches!(next, '"' | '\\' | '$' | '`') => {
+                            word.push(next);
+                            chars.next();
+                        }
+                        _ => word.push(inner),
+                    }
                 }
             }
+            // A comment: its apostrophes open no quote.
+            '#' if !started => while chars.next_if(|c| *c != '\n').is_some() {},
             '\\' => {
                 started = true;
                 match chars.next() {
