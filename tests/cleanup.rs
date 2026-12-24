@@ -296,3 +296,35 @@ fn a_damaged_original_is_kept_and_does_not_stop_the_cleanup() {
     home.run(&["clean", "--older-days", "30"], "");
     assert!(!damaged.exists());
 }
+
+/// An old view that cannot be read (written as another user) stays, and so does
+/// every original, since those it names are unknown.
+#[cfg(unix)]
+#[test]
+fn an_old_view_that_cannot_be_read_keeps_its_original() {
+    use std::os::unix::fs::PermissionsExt;
+    for automatic in [false, true] {
+        let home = Home::new();
+        let store = Store::open(Some(home.path("cache"))).unwrap();
+        let item = |id: &str| {
+            let (kind, hash) = id.split_once(':').unwrap();
+            home.path(&format!("cache/{kind}s/{hash}"))
+        };
+        let named = store.put("blob", b"named by a view\n").unwrap();
+        let view = json!({"schema_version":1,"scan_complete":true,"examined":0,"skipped":{},"notes":[],
+            "snapshots":[{"source":"f","blob":named,"bytes":16}],"records":[]});
+        let view = store.put_json(&view).unwrap();
+        age(&item(&named));
+        age(&item(&view));
+        fs::set_permissions(item(&view), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(item(&view)).is_ok() {
+            return; // root reads everything
+        }
+        home.clean(automatic);
+        assert!(item(&view).exists() && item(&named).exists());
+        // Readable again, it is old like any other.
+        fs::set_permissions(item(&view), fs::Permissions::from_mode(0o600)).unwrap();
+        home.clean(automatic);
+        assert!(!item(&view).exists() && !item(&named).exists());
+    }
+}

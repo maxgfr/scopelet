@@ -974,6 +974,14 @@ impl Store {
                 .is_some_and(|f| f == "artifacts")
                 .then_some(ARTIFACT_HEAD);
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // A view written as another user, say: whether it is one, and which
+            // originals it names, cannot be told. It stays, and so do they.
+            if head.is_some()
+                && fs::File::open(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                return Ok(Removal::Spared);
+            }
             if !is_item(path, name, head) && path.exists() {
                 index.add_foreign(path);
                 foreign_bytes += bytes;
@@ -1206,7 +1214,7 @@ enum Removal {
     Gone,
     /// Not a file Scopelet can recognise as its own: it stays.
     Foreign,
-    /// Used meanwhile, or the time is up.
+    /// Used meanwhile, not readable, or the time is up.
     Spared,
 }
 
