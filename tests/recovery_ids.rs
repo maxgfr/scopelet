@@ -491,6 +491,10 @@ fn expand_finds_json_text_as_the_view_shows_it() {
         found["records"][0]["text"],
         "    \"name\": \"svc-70\",\n    \"id\": 70\n"
     );
+    // A line of another JSON value may come first.
+    let mixed = "null\n{\"b\": 2, \"a\": 1}\n";
+    let found = find(mixed, &["\"a\":1,\"b\":2"]);
+    assert_eq!(found["records"][0]["start_line"], 2, "{found}");
     // The source's own bytes come first, and nothing is found where nothing is.
     assert_eq!(find(&lines, &["\"id\": 70,"])["total_records"], 1);
     assert_eq!(find(&lines, &["\"id\":700,"])["total_records"], 0);

@@ -24,11 +24,22 @@ pub(crate) struct Shown {
     tokens: Vec<(usize, usize)>,
 }
 
+/// Whether `source` starts with an object, an array, or a line that is any
+/// other JSON value (a JSONL source may hold `null` first).
+fn starts_as_json(source: &str) -> bool {
+    let source = source.trim_start();
+    source.starts_with(['{', '['])
+        || source
+            .lines()
+            .next()
+            .is_some_and(|line| serde_json::from_str::<serde::de::IgnoredAny>(line).is_ok())
+}
+
 impl Shown {
     /// None when `source` is neither JSON nor lines of JSON, or is longer than
     /// `MAX_SOURCE`.
     pub(crate) fn of(source: &str) -> Option<Self> {
-        if source.len() > MAX_SOURCE || !source.trim_start().starts_with(['{', '[']) {
+        if source.len() > MAX_SOURCE || !starts_as_json(source) {
             return None;
         }
         let mut shown = Self::default();
@@ -49,7 +60,7 @@ impl Shown {
             }
             return;
         }
-        if !source.trim_start().starts_with(['{', '[']) {
+        if !starts_as_json(source) {
             return;
         }
         let mut part = |range: std::ops::Range<usize>| {
