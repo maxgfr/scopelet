@@ -518,8 +518,9 @@ pub fn profile(args: &[String]) -> Option<Profile> {
         {
             Some(Profile::Search)
         }
-        // `-o FILE` writes the listing to a file.
-        "tree" if !args.iter().any(|a| a.starts_with("-o")) => Some(Profile::Search),
+        // `-o FILE`, or `o` in a cluster (`-ao FILE`), writes the listing to
+        // a file.
+        "tree" if !has_flag(args, &['o'], &[]) => Some(Profile::Search),
         "git" => {
             // Options before the subcommand: `-p`/`--paginate` there starts a
             // pager and `-c` can name a program (`core.fsmonitor`,
@@ -548,7 +549,12 @@ pub fn profile(args: &[String]) -> Option<Profile> {
                             "open-files-in-pager",
                         ],
                     ))
-                    || (command == "grep" && a.starts_with("-O"))
+                    // `-O` opens a pager, also in a cluster (`-nO`); what
+                    // follows an option with a value is that value.
+                    || (command == "grep"
+                        && a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].split(['A', 'B', 'C', 'm', 'e', 'f']).next().unwrap().contains('O'))
             };
             if rest.iter().any(unsafe_option) {
                 return None;

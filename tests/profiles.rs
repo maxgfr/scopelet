@@ -519,6 +519,10 @@ fn options_that_write_run_or_wait_are_never_recognized() {
         "git grep --open-files-in-pager=vim needle",
         "tree -o /tmp/out",
         "tree -o/tmp/out",
+        // In a cluster of short options too.
+        "tree -ao /tmp/out",
+        "git grep -nO needle",
+        "git grep -inOvim needle",
         "tail -fn5 build.log",
         "tail -Fq build.log",
         "docker logs -tf api",
