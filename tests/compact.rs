@@ -2243,6 +2243,15 @@ fn failures_that_share_a_name_are_counted_and_located_apart() {
         section("test_y", "tests/test_a.py:20"),
         section("test_y", "tests/test_b.py:30"),
     );
+    // Two classes of a file may each have a test of the same name too.
+    let classes = format!(
+        "{}{}{}{}{}=========================== short test summary info ============================\nFAILED a.py::TestA::test_x - assert 1 == 2\nFAILED a.py::TestB::test_x - assert 1 == 2\nFAILED a.py::TestB::test_x[a::b.c] - assert 1 == 2\nFAILED a.py::test_x - assert 1 == 2\n========= 4 failed, 600 passed in 3.2s =========\n",
+        passes(600),
+        section("TestA.test_x", "a.py:10"),
+        section("TestB.test_x", "a.py:20"),
+        section("TestB.test_x[a::b.c]", "a.py:25"),
+        section("test_x", "a.py:30"),
+    );
     let suite = |file: &str| {
         format!(
             "FAIL {file} (5.1 s)\n  \u{25cf} Test suite failed to run\n\n    SyntaxError: Unexpected token\n\n      at Object.<anonymous> ({file}:1:1)\n\n"
@@ -2271,6 +2280,10 @@ fn failures_that_share_a_name_are_counted_and_located_apart() {
         (
             pytest,
             "failed=3: tests/test_a.py::test_x[foo bar] (tests/test_a.py:12), tests/test_a.py::test_y (tests/test_a.py:20), tests/test_b.py::test_y (tests/test_b.py:30)",
+        ),
+        (
+            classes,
+            "failed=4: a.py::TestA::test_x (a.py:10), a.py::TestB::test_x (a.py:20), a.py::TestB::test_x[a::b.c] (a.py:25), a.py::test_x (a.py:30)",
         ),
         (
             jest,

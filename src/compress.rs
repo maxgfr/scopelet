@@ -3368,17 +3368,25 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
         });
         titles.entry(test).or_default().push(k);
     }
+    // Sections by their whole title, `TestCase.test_x`: two classes may each
+    // have a test of this name.
+    let mut whole: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (k, (_, title)) in sections.iter().enumerate() {
+        whole.entry(title).or_default().push(k);
+    }
     // The last `file:line` of each section, and the first section of a title
-    // that goes through a file. Read once, and only when a summary asks.
+    // (a whole one or not) that goes through a file. Read once, and only when
+    // a summary asks.
     type Located<'t> = (
         Vec<Option<(&'t str, &'t str)>>,
-        HashMap<(&'t str, &'t str), usize>,
+        HashMap<(bool, &'t str, &'t str), usize>,
     );
     let read_sections = || -> Located<'_> {
         let mut last = vec![None; sections.len()];
         let mut through = HashMap::default();
         for (test, titled) in &titles {
             for &k in titled {
+                let title = sections[k].1;
                 let start = sections[k].0 + 1;
                 let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
                 for location in lines[start..end]
@@ -3389,7 +3397,8 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
                     let part = |n: usize| location.get(n).unwrap().as_str();
                     last[k] = Some((part(1), part(2)));
                     if titled.len() > 1 {
-                        through.entry((*test, part(1))).or_insert(k);
+                        through.entry((false, *test, part(1))).or_insert(k);
+                        through.entry((true, title, part(1))).or_insert(k);
                     }
                 }
             }
@@ -3405,11 +3414,19 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
         // Two files may each fail a test of this name: its section is the
         // one that goes through its own file. One that no section names for
         // sure gets no location rather than another test's.
-        let titled = titles.get(test).map_or(&[][..], Vec::as_slice);
+        let title = id.get(file.len() + 2..).unwrap_or("");
+        let title = match title.find('[') {
+            Some(i) => title[..i].replace("::", ".") + &title[i..],
+            None => title.replace("::", "."),
+        };
+        let (exact, test, titled) = match whole.get(title.as_str()) {
+            Some(titled) => (true, title.as_str(), titled.as_slice()),
+            None => (false, test, titles.get(test).map_or(&[][..], Vec::as_slice)),
+        };
         let location = match titled {
             [] => None,
             [only] => Some(*only),
-            _ => located.1.get(&(test, file)).copied(),
+            _ => located.1.get(&(exact, test, file)).copied(),
         }
         .and_then(|k| located.0[k])
         .map(|(file, line)| format!("{file}:{line}"));
