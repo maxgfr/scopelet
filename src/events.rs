@@ -325,11 +325,11 @@ pub fn stats(cache: Option<PathBuf>, days: u64) -> Stats {
         journal,
         ..Stats::default()
     };
-    let mut compressed: Vec<&Event> = Vec::new();
+    let mut compressed: Vec<(usize, &Event)> = Vec::new();
     let profile_of = |e: &Event| e.profile.clone().unwrap_or_else(|| "none".into());
     let program_of = |e: &Event| e.program.clone().unwrap_or_else(|| "unknown".into());
     let mut unprofiled: BTreeMap<String, usize> = BTreeMap::new();
-    for event in &events {
+    for (i, event) in events.iter().enumerate() {
         match (event.kind, event.reason) {
             (Kind::Compress, Some(Reason::Compressed)) => {
                 stats.compressions += 1;
@@ -346,7 +346,7 @@ pub fn stats(cache: Option<PathBuf>, days: u64) -> Stats {
                     stats.anchored += 1;
                     profile.anchored += 1;
                 }
-                compressed.push(event);
+                compressed.push((i, event));
             }
             (Kind::Compress, Some(Reason::Repeat)) => {
                 let saved = event.bytes_in.saturating_sub(event.bytes_out) as u64;
@@ -388,22 +388,28 @@ pub fn stats(cache: Option<PathBuf>, days: u64) -> Stats {
     // An expansion counts for a compression it follows and names. The latest
     // expansion of each reference is found once, so each compression is one
     // lookup instead of a pass over the whole journal.
-    let mut latest: BTreeMap<&str, &str> = BTreeMap::new();
-    for event in events.iter().filter(|e| e.kind == Kind::Expand) {
-        if let Some(reference) = event.artifact.as_deref() {
-            let at = latest.entry(reference).or_insert(event.ts.as_str());
-            if event.ts.as_str() > *at {
-                *at = event.ts.as_str();
-            }
+    // Within one second, the journal's order tells which came first.
+    let mut latest: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+    for (i, event) in events.iter().enumerate() {
+        if event.kind == Kind::Expand
+            && let Some(reference) = event.artifact.as_deref()
+        {
+            let at = (event.ts.as_str(), i);
+            let last = latest.entry(reference).or_insert(at);
+            *last = at.max(*last);
         }
     }
-    let expanded = |c: &&&Event| {
+    let expanded = |(i, c): &&(usize, &Event)| {
         [c.artifact.as_deref(), c.blob.as_deref()]
             .into_iter()
             .flatten()
-            .any(|reference| latest.get(reference).is_some_and(|at| *at >= c.ts.as_str()))
+            .any(|reference| {
+                latest
+                    .get(reference)
+                    .is_some_and(|at| *at > (c.ts.as_str(), *i))
+            })
     };
-    for event in compressed.iter().filter(expanded) {
+    for (_, event) in compressed.iter().filter(expanded) {
         stats.expanded_after_compression += 1;
         stats
             .profiles

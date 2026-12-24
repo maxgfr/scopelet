@@ -1794,6 +1794,46 @@ fn a_failed_expansion_is_not_counted_as_one() {
         .arg("compress")
         .write_stdin(big)
         .output()
+/// Times are whole seconds: within one, the journal's order tells whether the
+/// expansion came after the compression or before it.
+#[test]
+fn an_expansion_before_a_compression_is_not_counted_as_its_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let big: String = (0..2000).map(|i| format!("line {i} of noise\n")).collect();
+    let out = cli(dir.path())
+        .arg("compress")
+        .write_stdin(big)
+        .output()
+        .unwrap();
+    let view = String::from_utf8(out.stdout).unwrap();
+    cli(dir.path())
+        .args(["expand", view_id(&view)])
+        .assert()
+        .success();
+    let journal = fs::read_dir(dir.path().join("cache/events"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    let events: Vec<Value> = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            event["ts"] = json!("2999-01-01T00:00:00Z");
+            event
+        })
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (order, expected) in [([0, 1], 1), ([1, 0], 0)] {
+        let lines: String = order.map(|i| format!("{}\n", events[i])).concat();
+        fs::write(&journal, lines).unwrap();
+        let out = cli(dir.path()).arg("stats").output().unwrap();
+        let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stats["expanded_after_compression"], expected, "{stats}");
+    }
+}
+
         .unwrap()
         .stdout;
     let view = String::from_utf8(view).unwrap();
