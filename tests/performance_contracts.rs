@@ -214,6 +214,9 @@ fn optimized_queries_equal_materialized_datasets() {
         json!([{"op":"filter","pointer":"/state","equals":"bad"},{"op":"group","pointer":"/group"}]),
         json!([{"op":"project","pointers":["/state"]},{"op":"count"}]),
         json!([{"op":"filter","pointer":"/missing","equals":null},{"op":"count"}]),
+        json!([{"op":"filter","pointer":"/state","equals":"bad"}]),
+        json!([{"op":"filter","pointer":"/state","equals":"bad"},{"op":"filter","pointer":"/group","equals":1.23}]),
+        json!([{"op":"filter","pointer":"/missing","equals":null}]),
     ] {
         let request: Request = serde_json::from_value(json!({"version":1,"source":{"type":"file","path":file,"format":"jsonl"},"operations":operations})).unwrap();
         let mut old = sources::load(&request.source, &store, cancel()).unwrap();

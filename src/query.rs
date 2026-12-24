@@ -48,15 +48,18 @@ fn valid_pointer(p: &str) -> bool {
     p.is_empty() || p.starts_with('/')
 }
 fn streamable(operations: &[Operation]) -> bool {
+    let filter =
+        |op: &Operation| matches!(op, Operation::Filter { pointer, .. } if valid_pointer(pointer));
     let Some((last, filters)) = operations.split_last() else {
         return false;
     };
     (matches!(last, Operation::Count)
-        || matches!(last, Operation::Group { pointer, .. } if valid_pointer(pointer)))
-        && filters
-            .iter()
-            .all(|op| matches!(op, Operation::Filter { pointer, .. } if valid_pointer(pointer)))
+        || matches!(last, Operation::Group { pointer, .. } if valid_pointer(pointer))
+        || filter(last))
+        && filters.iter().all(filter)
 }
+/// One pass over the rows, which keeps only what the operations ask for: a
+/// count, groups, or the rows its filters let through.
 fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Dataset> {
     let path = Path::new(path).canonicalize()?;
     let name = path.to_string_lossy().into_owned();
@@ -64,7 +67,12 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
     let blob = store.put("blob", &raw)?;
     let text = std::str::from_utf8(&raw)
         .context("text and JSON sources must be UTF-8; original bytes are saved in cache")?;
-    let (last, filters) = operations.split_last().unwrap();
+    let filters = match operations.split_last() {
+        Some((Operation::Count | Operation::Group { .. }, filters)) => filters,
+        _ => operations,
+    };
+    let last = operations.last().unwrap();
+    let mut rows = Vec::new();
     let mut count = 0;
     let mut groups: BTreeMap<String, (Value, usize)> = BTreeMap::new();
     let mut missing = None;
@@ -100,6 +108,8 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
             } else if missing.is_none() {
                 missing = Some(format!("missing JSON pointer {pointer:?} in {name}"));
             }
+        } else if let Operation::Filter { .. } = last {
+            rows.push((i + 1, value));
         }
     }
     // Parse the entire source before surfacing an operation error, just as load + apply.
@@ -110,11 +120,12 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
         examined: 1,
         snapshots: vec![Snapshot {
             source: name.clone(),
-            blob,
+            blob: blob.clone(),
             bytes: raw.len(),
-            local_path: Some(name),
+            local_path: Some(name.clone()),
         }],
         records: match last {
+            Operation::Filter { .. } => sources::Parsed::Jsonl(rows).records(&name, blob),
             Operation::Count => vec![Record::derived(json!({"count":count}))],
             Operation::Group { order, .. } => pipeline::group_records(groups, *order),
             _ => unreachable!(),
