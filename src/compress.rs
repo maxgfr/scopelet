@@ -254,20 +254,43 @@ fn reported<'t>(pattern: &regex::Regex, line: &'t str) -> Result<&'t str, bool> 
     // The end of the last name found: what else matches inside it is as much
     // a part of it, and one long name is read once.
     let mut named = 0;
+    // So is one long word that counts nothing many times (`"failed":0,...`):
+    // the word the last match ended in, and what the last token was.
+    let mut word = 0..0;
+    let mut last = (0..0, false);
     let found = pattern.find_iter(line).find(|m| {
         if m.end() <= named {
             return false;
         }
         let start = m.start() + (m.as_str().len() - m.as_str().trim_start().len());
-        let begin = line[..start]
-            .rfind(char::is_whitespace)
-            .map_or(0, |i| i + line[i..].chars().next().unwrap().len_utf8());
-        let end = line[m.end()..]
-            .find(char::is_whitespace)
-            .map_or(line.len(), |i| m.end() + i);
-        let token = &line[begin..end];
-        let name = token.trim_end_matches(|c: char| c.is_ascii_digit() || ":,;)]}'\"`".contains(c));
-        let reports = !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name));
+        let begin = if start < word.end {
+            word.start
+        } else {
+            line[word.end..start]
+                .rfind(char::is_whitespace)
+                .map_or(word.end, |i| {
+                    let i = word.end + i;
+                    i + line[i..].chars().next().unwrap().len_utf8()
+                })
+        };
+        if m.end() > word.end {
+            let end = line[m.end()..]
+                .find(char::is_whitespace)
+                .map_or(line.len(), |i| m.end() + i);
+            let inside = &line[begin..m.end()];
+            let from = inside.char_indices().rfind(|(_, c)| c.is_whitespace());
+            word = from.map_or(begin, |(i, c)| begin + i + c.len_utf8())..end;
+        }
+        let end = word.end;
+        if last.0 != (begin..end) {
+            let token = &line[begin..end];
+            let name =
+                token.trim_end_matches(|c: char| c.is_ascii_digit() || ":,;)]}'\"`".contains(c));
+            let reports =
+                !(token.contains('/') || token.contains("::") || EXTENSION.is_match(name));
+            last = (begin..end, reports);
+        }
+        let reports = last.1;
         named = if reports { named } else { end };
         let nothing = reports && counts_nothing(line, m.range());
         none |= nothing;

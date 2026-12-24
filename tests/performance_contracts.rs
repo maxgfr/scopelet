@@ -595,7 +595,10 @@ fn repeated_names_and_rewritten_lines_take_linear_time() {
         .collect();
     // One word that names errors, and reports none.
     let named = format!("{}\n", "error/".repeat(300_000)) + &"ok\n".repeat(3000);
+    // One word that counts nothing many times, as JSON behind a prompt does.
+    let counted = format!("> report\ndata:{}\n", "{\"errors\":0},".repeat(40_000));
     for (name, raw, shown) in [
+        ("counted", counted, "data:{\"errors\":0},"),
         (
             "pytest",
             pytest,
