@@ -155,10 +155,14 @@ pub(crate) fn load_search(
                     .filter(|s| s.local_path.is_some())
                     .map(|s| s.blob.as_str())
                     .collect();
+                // So does an empty answer about one file, whose snapshot is
+                // named by its path: "none" is stale once the file changed.
+                let one_file = |s: &Snapshot| s.local_path.as_ref() == Some(&s.source);
                 let strict = !data
                     .records
                     .iter()
-                    .all(|r| r.blob.as_deref().is_some_and(|b| local.contains(b)));
+                    .all(|r| r.blob.as_deref().is_some_and(|b| local.contains(b)))
+                    || data.records.is_empty() && data.snapshots.iter().any(one_file);
                 let mut changed = 0;
                 for s in &data.snapshots {
                     if let Some(path) = &s.local_path {

@@ -379,3 +379,41 @@ fn a_saved_null_is_still_a_json_value() {
     ));
     assert_eq!(text["records"][0].get("value"), None);
 }
+
+/// "None" is an answer about the file too: it is not given again once the file
+/// has changed.
+#[test]
+fn a_saved_empty_answer_is_not_reused_for_a_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("runs.jsonl");
+    for operations in [
+        &["--filter", "/status", "--equals", "\"failed\""][..],
+        &[
+            "--filter",
+            "/status",
+            "--equals",
+            "\"failed\"",
+            "--group",
+            "/suite",
+        ],
+    ] {
+        std::fs::write(&file, "{\"suite\":\"a\",\"status\":\"ok\"}\n").unwrap();
+        let args = [
+            "query",
+            "--file",
+            file.to_str().unwrap(),
+            "--format",
+            "jsonl",
+        ];
+        let view = ok(cli(dir.path(), &[&args[..], operations].concat()));
+        assert_eq!(view["total_records"], 0);
+        let same = ok(reuse(dir.path(), &view["artifact"], json!([])));
+        assert_eq!(same["total_records"], 0);
+
+        std::fs::write(&file, "{\"suite\":\"a\",\"status\":\"failed\"}\n").unwrap();
+        rejected(
+            reuse(dir.path(), &view["artifact"], json!([])),
+            "source changed",
+        );
+    }
+}
