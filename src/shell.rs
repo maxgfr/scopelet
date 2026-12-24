@@ -244,7 +244,8 @@ pub fn parse(command: &str) -> Option<Script> {
             Token::Word(word, _) => simple.argv.push(word),
             Token::Redirect(redirect) => simple.redirects.push(redirect),
             Token::Pipe => {
-                if simple.argv.is_empty() {
+                // zsh sends the output to the pipe as well, `sh` does not.
+                if simple.argv.is_empty() || simple.redirects.contains(&Redirect::OutToNull) {
                     return None;
                 }
                 pipeline.push(Simple::default());
@@ -442,6 +443,8 @@ mod tests {
             "a && && b",
             "a | | b",
             "a |",
+            "a >/dev/null | b",
+            "a 2>&1 1>/dev/null | b",
             "&& a",
             "FOO=1",
             "'unterminated",
