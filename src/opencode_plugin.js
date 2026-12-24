@@ -13,7 +13,15 @@ const CONFIG = __SCOPELET_CONFIG__;
 const SMALL = __SCOPELET_SMALL__;
 const MAX_INPUT = __SCOPELET_MAX_INPUT__;
 // OpenCode keeps the tail of a long shell result and ends it with this notice.
-const TRUNCATED = /\n+\[showing lines \d+-\d+ of \d+; full output saved to ([^\n\]]+)\]$/;
+const TRUNCATED = /\n\[showing lines \d+-\d+ of \d+; full output saved to ([^\n\]]+)\]$/;
+
+// Without its final newlines. `/\n+$/` would take quadratic time on a long run
+// of blank lines before other text.
+function trimmed(text) {
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "\n") end--;
+  return text.slice(0, end);
+}
 
 // Asynchronous, so a compression never blocks OpenCode's event loop.
 function hook(event) {
@@ -65,9 +73,9 @@ async function savedOutput(text, project) {
     if (parent !== directory) return null;
     const stat = await lstat(file);
     if (!stat.isFile() || stat.size > MAX_INPUT) return null;
-    const full = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(file));
-    const shown = text.slice(0, notice.index).replace(/\n+$/, "").slice(-1000);
-    return full.replace(/\n+$/, "").endsWith(shown) ? full : null;
+    const full = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readFile(file));
+    const shown = trimmed(text.slice(0, notice.index)).slice(-1000);
+    return trimmed(full).endsWith(shown) ? full : null;
   } catch {
     return null;
   }

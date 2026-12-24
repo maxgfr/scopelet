@@ -1215,6 +1215,8 @@ fn opencode_plugin_file_drives_the_binary_from_node() {
         )
     };
     fs::write(saved.join("sh_01truncated.out"), &full).unwrap();
+    // A byte order mark is part of what the command wrote.
+    fs::write(saved.join("sh_04bom.out"), format!("\u{feff}{full}")).unwrap();
     // A path named by the visible text is followed only into OpenCode's own directory.
     let outside = dir.path().join("outside");
     fs::create_dir(&outside).unwrap();
@@ -1228,6 +1230,8 @@ fn opencode_plugin_file_drives_the_binary_from_node() {
         "truncated": truncated(&saved.join("sh_01truncated.out")),
         "outside": truncated(&outside.join("sh_02outside.out")),
         "link": truncated(&saved.join("sh_03link.out")),
+        "bom": truncated(&saved.join("sh_04bom.out")),
+        "blank": "\n".repeat(200_000) + "end",
     });
     let script = format!(
         r#"import plugin from {};
@@ -1258,8 +1262,10 @@ for (const [name, text] of Object.entries(texts)) {{
   const event = v2Event("shell", "seq 1 3000", text);
   event.result.output.truncated = true;
   event.result.metadata.truncated = true;
+  const started = Date.now();
   await registered["tool.execute.after"](event);
   truncated[name] = event.result;
+  truncated[name].elapsed = Date.now() - started;
 }}
 // The guidance only depends on the mode file. A second step gets it without
 // the binary being asked, which is moved away to prove it; a changed mode
@@ -1351,6 +1357,10 @@ console.log(JSON.stringify({{ v2: {{ compressed: v2Output.result, small: v2Small
     let recovered = find("truncated", "^1$");
     assert_eq!(recovered[0]["start_line"], 1, "{recovered}");
     assert!(recovered[0]["text"].as_str().unwrap().starts_with("1\n2\n"));
+    assert_eq!(find("bom", "^\u{feff}1$")[0]["start_line"], 1);
+    // Reading a long run of blank lines froze OpenCode for its length squared.
+    let blank = &result["v2"]["truncated"]["blank"]["elapsed"];
+    assert!(blank.as_u64().unwrap() < 10_000, "{blank} ms");
     for name in ["outside", "link"] {
         assert_eq!(find(name, "^1$"), json!([]), "{name}");
         assert_eq!(find(name, "^forged$"), json!([]), "{name}");
@@ -1784,16 +1794,6 @@ fn stats_count_compressions_pass_throughs_and_later_expansions() {
     }
 }
 
-/// The journal records how evidence was read. An expansion that failed read
-/// nothing, so it must not raise the expand rate that flags a tight budget.
-#[test]
-fn a_failed_expansion_is_not_counted_as_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let big: String = (0..2000).map(|i| format!("line {i} of noise\n")).collect();
-    let view = cli(dir.path())
-        .arg("compress")
-        .write_stdin(big)
-        .output()
 /// Times are whole seconds: within one, the journal's order tells whether the
 /// expansion came after the compression or before it.
 #[test]
@@ -1834,6 +1834,16 @@ fn an_expansion_before_a_compression_is_not_counted_as_its_recovery() {
     }
 }
 
+/// The journal records how evidence was read. An expansion that failed read
+/// nothing, so it must not raise the expand rate that flags a tight budget.
+#[test]
+fn a_failed_expansion_is_not_counted_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let big: String = (0..2000).map(|i| format!("line {i} of noise\n")).collect();
+    let view = cli(dir.path())
+        .arg("compress")
+        .write_stdin(big)
+        .output()
         .unwrap()
         .stdout;
     let view = String::from_utf8(view).unwrap();
