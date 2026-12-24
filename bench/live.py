@@ -511,7 +511,8 @@ def parse_stream(text):
     Missing figures stay None: an unknown usage is never zero.
     """
     tool_calls, tools, result, models, views = 0, {}, None, set(), 0
-    for line in text.splitlines():
+    # Not `splitlines`: a JSON string may hold U+2028, U+2029 or U+0085.
+    for line in text.split('\n'):
         try:
             event = json.loads(line)
         except json.JSONDecodeError:

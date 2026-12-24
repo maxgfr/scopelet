@@ -27,6 +27,13 @@ STREAM = '\n'.join(json.dumps(e) for e in [
 
 
 class ParseTests(unittest.TestCase):
+    def test_unicode_line_separators_in_a_string_split_no_event(self):
+        for separator in '\u2028\u2029\x85':
+            event = {'type': 'result', 'result': f'a{separator}b',
+                     'usage': {'input_tokens': 12, 'cache_creation_input_tokens': 3, 'cache_read_input_tokens': 5}}
+            record = live.parse_stream(json.dumps(event, ensure_ascii=False) + '\r\n')
+            self.assertEqual(record['input_total'], 20, repr(separator))
+
     def test_a_transcript_gives_usage_turns_tools_and_answer(self):
         record = live.parse_stream(STREAM)
         self.assertEqual(record['tool_calls'], 2)
