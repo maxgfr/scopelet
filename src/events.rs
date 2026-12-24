@@ -412,10 +412,10 @@ pub fn stats(cache: Option<PathBuf>, days: u64) -> Stats {
             .expanded += 1;
     }
     stats.expand_rate = (stats.compressions > 0)
-        .then(|| stats.expanded_after_compression as f64 / stats.compressions as f64);
+        .then_some(stats.expanded_after_compression as f64 / stats.compressions as f64);
     for profile in stats.profiles.values_mut() {
         profile.expand_rate = (profile.compressions > 0)
-            .then(|| profile.expanded as f64 / profile.compressions as f64);
+            .then_some(profile.expanded as f64 / profile.compressions as f64);
         profile.budget_probably_tight = profile.compressions >= TIGHT_MIN
             && profile.expand_rate.is_some_and(|rate| rate > TIGHT_RATE);
     }
