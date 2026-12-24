@@ -951,15 +951,29 @@ fn execute(cli: Cli) -> Result<i32> {
                     return Ok(());
                 }
                 if id.starts_with("artifact:") {
-                    let data = store.dataset(&id)?;
+                    let read = store.dataset(&id);
                     if manifest {
                         let schema = scopelet::store::artifact_schema(&bytes)?;
+                        // Without its original, an artifact still names it.
+                        let (data, lost) = match read {
+                            Ok(data) => (data, false),
+                            Err(error) => {
+                                let mut head = store.dataset_head(&id)?;
+                                head.notes
+                                    .push(format!("The records cannot be read: {error:#}"));
+                                (head, true)
+                            }
+                        };
                         let mut value = manifest_view(&data, max_bytes, schema)?;
+                        if lost {
+                            value["total_records"] = json!(null);
+                        }
                         if let (Some(note), Some(notes)) = (&note, value["notes"].as_array_mut()) {
                             notes.insert(0, json!(note));
                         }
                         print(&value)?;
                     } else {
+                        let data = read?;
                         ensure!(
                             start.is_none() && end.is_none(),
                             "line ranges require a blob reference"

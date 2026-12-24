@@ -150,6 +150,32 @@ fn a_missing_or_damaged_original_fails_the_rehydration() {
     assert_eq!(store.dataset_head(id).unwrap().snapshots[0].blob, blob);
 }
 
+/// The command's manifest answered with "No such file" and nothing else.
+#[test]
+fn the_manifest_of_an_artifact_names_a_lost_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().into())).unwrap();
+    let (_, raw) = &inputs()[0];
+    let text = compressed(dir.path(), raw.as_bytes()).unwrap();
+    let id = artifact(dir.path(), &text);
+    let blob = store.dataset_head(&id).unwrap().snapshots[0].blob.clone();
+    std::fs::remove_file(dir.path().join("blobs").join(&blob[5..])).unwrap();
+    let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("scopelet"))
+        .env("SCOPELET_CONFIG_DIR", dir.path().join("config"))
+        .arg("--cache-dir")
+        .arg(dir.path())
+        .args(["expand", &id, "--manifest"])
+        .output()
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{manifest}");
+    assert_eq!(manifest["snapshots"][0]["blob"], blob, "{manifest}");
+    // Unknown is not zero.
+    assert!(manifest["total_records"].is_null(), "{manifest}");
+    let notes = manifest["notes"].to_string();
+    assert!(notes.contains("records cannot be read"), "{manifest}");
+}
+
 #[test]
 fn queries_over_a_schema_2_artifact_store_self_contained_results() {
     let dir = tempfile::tempdir().unwrap();
