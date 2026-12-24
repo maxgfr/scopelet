@@ -344,3 +344,38 @@ fn a_filter_compares_numbers_by_value_at_any_size() {
         }
     }
 }
+
+/// What `query --spec` answers for a saved artifact and these operations.
+fn reuse(dir: &std::path::Path, artifact: &Value, operations: Value) -> std::process::Output {
+    let spec = dir.join("spec.json");
+    let source = json!({"type": "artifact", "id": artifact});
+    let request = json!({"version": 1, "source": source, "operations": operations});
+    std::fs::write(&spec, request.to_string()).unwrap();
+    cli(dir, &["query", "--spec", spec.to_str().unwrap()])
+}
+
+/// A `null` of a JSON source is a value: saved, it is not a record without one.
+#[test]
+fn a_saved_null_is_still_a_json_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.json");
+    std::fs::write(&file, "[null,1]").unwrap();
+    let args = ["query", "--file", file.to_str().unwrap(), "--format"];
+    let view = ok(cli(dir.path(), &[&args[..], &["json"]].concat()));
+    assert_eq!(view["records"][0].get("value"), Some(&Value::Null));
+
+    let id = view["artifact"].as_str().unwrap();
+    let saved = ok(cli(dir.path(), &["expand", id]));
+    assert_eq!(saved["records"], view["records"]);
+    let filter = json!([{"op": "filter", "pointer": "", "equals": 1}]);
+    let one = ok(reuse(dir.path(), &view["artifact"], filter));
+    assert_eq!(one["total_records"], 1, "{one}");
+
+    // A record of text still has none.
+    let text = ok(cli(dir.path(), &[&args[..], &["text"]].concat()));
+    let text = ok(cli(
+        dir.path(),
+        &["expand", text["artifact"].as_str().unwrap()],
+    ));
+    assert_eq!(text["records"][0].get("value"), None);
+}

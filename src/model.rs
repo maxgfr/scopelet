@@ -145,13 +145,22 @@ pub struct Record {
     pub end_line: Option<usize>,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "written",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omitted_lines: Option<usize>,
     /// The displayed text stops inside a line; exact bytes stay in `blob`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub text_truncated: bool,
+}
+
+/// A value that is written, `null` included: only a record without one has none.
+fn written<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
 }
 
 fn is_false(value: &bool) -> bool {
