@@ -2960,6 +2960,34 @@ fn lockfile_and_generated_diffs_become_one_counted_line() {
     assert_eq!(original(dir.path(), &text), raw.as_bytes());
 }
 
+/// A line of a command's output that a diff above it holds as well, as
+/// context or in a lockfile: the repetition was looked up in a group the
+/// diff's line never had, a panic that left the output as it was.
+#[test]
+fn output_that_repeats_a_line_of_a_diff_above_it_is_still_compressed() {
+    let shard = |i: usize| format!(" shard {i} exit status {}", usize::from(i == 7));
+    let output: String = (0..600)
+        .map(|i| shard(if i == 300 { 7 } else { i % 4 }) + "\n")
+        .collect();
+    for file in ["ci/expected.txt", "Cargo.lock"] {
+        let dir = tempfile::tempdir().unwrap();
+        let context = [shard(3), shard(7), shard(9), "+x".into()];
+        let diff = diff_file(file, &context);
+        let first = diff.lines().count() + 2;
+        let raw = format!("{diff}done\n{output}");
+        let text = anchored(dir.path(), &raw, None, &[]);
+        let folded = format!(
+            "\n{first} similar=599 last={} {}\n{} {}\n",
+            first + 599,
+            shard(0),
+            first + 300,
+            shard(7)
+        );
+        assert!(text.contains(&folded), "{file}: {folded}\n{text}");
+        assert_eq!(original(dir.path(), &text), raw.as_bytes());
+    }
+}
+
 /// `git diff | head; cargo test`: the hunk announces more lines than it has,
 /// and the indented output behind it was hidden as a lockfile's context.
 #[test]

@@ -1460,7 +1460,7 @@ fn text_units<'a>(
     // this exact view, and it carries the vocabulary matches and, later, the
     // group for every repetition. A log of the same line five hundred times
     // runs the diagnostic patterns once, not five hundred times.
-    let first: Vec<u32> = {
+    let mut first: Vec<u32> = {
         let mut by_text: HashMap<&str, u32> = HashMap::default();
         views
             .iter()
@@ -1590,6 +1590,16 @@ fn text_units<'a>(
     }
     for i in (0..n).filter(|&i| collapsed.get(i)) {
         trivial.clear(i);
+    }
+    if roles.is_some() {
+        // The same text can be a hunk's context, a line hidden with a
+        // lockfile's diff and a line of another command's output: these are
+        // grouped apart, so each only repeats the lines read as it is.
+        let mut by_text: HashMap<(&str, bool, bool), u32> = HashMap::default();
+        for (i, view) in views.iter().enumerate() {
+            let read_as = (view.as_ref(), trivial.get(i), collapsed.get(i));
+            first[i] = *by_text.entry(read_as).or_insert(i as u32);
+        }
     }
     // Collapsed sections by their header line, which each unit asks for: a
     // diff of thousands of files is not searched once per line.
