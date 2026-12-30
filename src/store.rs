@@ -365,21 +365,34 @@ struct CleanIndex {
     /// Files with the name of an item that hold none, by folder and name, with
     /// their size and modification time when they were read.
     foreign: BTreeMap<String, (u64, u64)>,
+    /// The hash of both. An original is removed when no reference names it, so
+    /// one damaged on disk must not be believed.
+    #[serde(default)]
+    check: String,
     #[serde(skip)]
     changed: bool,
 }
 
 impl CleanIndex {
+    fn digest(&self) -> Option<String> {
+        let both = serde_json::to_vec(&(&self.artifacts, &self.foreign));
+        both.ok().map(|bytes| digest(&bytes))
+    }
     /// None when a file of that name is not one: it is left alone. One cut
-    /// short (a full disk, before the write was checked) starts over.
+    /// short (a full disk, before the write was checked), damaged or written
+    /// without its hash starts over.
     fn read(root: &Path) -> Option<Self> {
         let path = root.join(CLEAN_INDEX);
         match fs::symlink_metadata(&path) {
             Ok(found) if !found.is_file() => None,
             Ok(_) => {
                 let bytes = read_bounded(&path, MAX_STORE_FILE).ok()?;
-                match serde_json::from_slice(&bytes) {
-                    Ok(index) => Some(index),
+                match serde_json::from_slice::<Self>(&bytes) {
+                    Ok(index) if index.digest().as_ref() == Some(&index.check) => Some(index),
+                    Ok(_) => Some(Self {
+                        changed: true,
+                        ..Self::default()
+                    }),
                     Err(error)
                         if error.is_eof()
                             && (bytes.is_empty() || bytes.starts_with(br#"{"artifacts":{"#)) =>
@@ -400,6 +413,10 @@ impl CleanIndex {
         if !std::mem::take(&mut self.changed) {
             return;
         }
+        let Some(check) = self.digest() else {
+            return;
+        };
+        self.check = check;
         let write = || -> Result<()> {
             let mut temp = tempfile::Builder::new()
                 .prefix(TEMP_PREFIX)

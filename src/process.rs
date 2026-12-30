@@ -26,6 +26,10 @@ pub struct Captured {
     pub stderr_gap: Option<Gap>,
 }
 
+/// How the line that stands for a gap ends.
+const LEFT_OUT: &str =
+    " left out here: a capture keeps the first and the last 16 MiB of a stream ...]";
+
 /// The middle of a stream that printed more than the limit: its first and its
 /// last bytes are kept, since what a command ends with is what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +42,10 @@ pub struct Gap {
 }
 
 impl Gap {
+    /// Whether `line` is the one `mark` writes.
+    pub fn is_mark(line: &str) -> bool {
+        line.starts_with("[... ") && line.ends_with(LEFT_OUT)
+    }
     fn size(&self) -> String {
         format!("{} lines ({} bytes)", self.lines, self.bytes)
     }
@@ -53,10 +61,7 @@ impl Gap {
         } else {
             "\n"
         };
-        let line = format!(
-            "{start}[... {} left out here: a capture keeps the first and the last 16 MiB of a stream ...]\n",
-            self.size()
-        );
+        let line = format!("{start}[... {}{LEFT_OUT}\n", self.size());
         saved.splice(self.at..self.at, line.into_bytes());
         saved
     }
@@ -79,6 +84,8 @@ struct Kept {
     oldest: usize,
     bytes: u64,
     lines: u64,
+    /// The last byte left out ended a line: the oldest one starts the next.
+    line_starts: bool,
 }
 
 #[cfg(unix)]
@@ -90,6 +97,7 @@ impl Kept {
             oldest: limit / 2,
             bytes: 0,
             lines: 0,
+            line_starts: false,
         }
     }
     fn push(&mut self, mut read: &[u8]) {
@@ -101,6 +109,7 @@ impl Kept {
             let overwritten = &mut self.saved[self.oldest..self.oldest + next.len()];
             self.bytes += next.len() as u64;
             self.lines += memchr::memchr_iter(b'\n', overwritten).count() as u64;
+            self.line_starts = overwritten.ends_with(b"\n");
             overwritten.copy_from_slice(next);
             self.oldest += next.len();
             if self.oldest == self.limit {
@@ -125,6 +134,7 @@ impl Kept {
             None => half - cut_character(head),
         };
         let end = match memchr::memchr(b'\n', &tail[..tail.len().min(reach)]) {
+            _ if self.line_starts => half,
             Some(i) => half + i + 1,
             None => {
                 half + tail

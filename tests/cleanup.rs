@@ -223,6 +223,30 @@ fn the_daily_cleanup_repairs_a_truncated_index() {
     }
 }
 
+/// One whose bytes changed on the disk is not believed: what it says no view
+/// names is removed.
+#[test]
+fn the_daily_cleanup_does_not_trust_a_damaged_index() {
+    let home = Home::new();
+    let index = home.path("cache/clean-index");
+    let store = Store::open(Some(home.path("cache"))).unwrap();
+    let named = store.put("blob", b"named by a view\n").unwrap();
+    let view = json!({"schema_version":1,"scan_complete":true,"examined":0,"skipped":{},"notes":[],
+        "snapshots":[{"source":"f","blob":named,"bytes":16}],"records":[]});
+    store.put_json(&view).unwrap();
+    home.clean(true);
+    let whole = fs::read_to_string(&index).unwrap();
+    let other = if named.ends_with('0') { "1" } else { "0" };
+    let damaged = whole.replace(&named, &(named[..named.len() - 1].to_owned() + other));
+    assert_ne!(whole, damaged);
+    fs::write(&index, damaged).unwrap();
+    let original = home.path(&format!("cache/blobs/{}", &named[5..]));
+    age(&original);
+    home.clean(true);
+    assert!(original.exists(), "a view still names it");
+    assert_eq!(fs::read_to_string(&index).unwrap(), whole);
+}
+
 /// A view in use is read by one daily pass and not again: the second here
 /// could not read it, and still knows which originals it names.
 #[cfg(unix)]

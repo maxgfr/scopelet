@@ -98,6 +98,13 @@ fn an_output_past_the_limit_keeps_its_head_and_its_tail() {
         );
         assert!(marker.contains(&format!("{} lines", gap.lines)));
     }
+    // Lines of one length may end where the kept tail begins: it starts with a
+    // whole one, and only what is between them goes.
+    let script = "i=0; while [ $i -lt 256 ]; do printf 'head%03d\\n' $i; [ $i = 127 ] && echo middle; i=$((i+1)); done";
+    let even = capture(shell(script), Duration::from_secs(4), 2048);
+    let gap = even.stdout_gap.unwrap();
+    assert_eq!((gap.at, gap.bytes, gap.lines), (1024, 7, 1));
+    assert!(even.stdout[1024..].starts_with(b"head128\n"));
     // Exactly the limit is no overflow.
     let exact = capture(shell("printf 12345678"), Duration::from_secs(2), 8);
     assert_eq!(exact.stdout, b"12345678");
@@ -135,6 +142,8 @@ fn a_run_past_the_capture_limit_still_shows_its_final_error() {
         shown.contains("error: linking failed at the very end"),
         "{shown}"
     );
+    // Where the middle went is said whatever else there is to show.
+    assert!(shown.contains(" left out here: "), "{shown}");
     let note = String::from_utf8_lossy(&output.stderr);
     assert!(
         note.contains("capture_complete=false exit_code=7"),
@@ -609,8 +618,11 @@ fn a_finished_command_keeps_what_it_left_running() {
 fn termination_signals_end_a_read_of_standard_input() {
     use std::io::{Read, Write};
     let home = tempfile::tempdir().unwrap();
+    // What would be compressed, had it ended, is what was read and no more.
+    let many = "building module\n".repeat(1000);
     for (args, input, expected) in [
         (&["compress"][..], "first line\n", "first line\n"),
+        (&["compress"], &many, &many),
         (&["query", "--spec", "-"], "{\"version\":", ""),
     ] {
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -624,6 +636,7 @@ fn termination_signals_end_a_read_of_standard_input() {
                 .spawn()
                 .unwrap();
             let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
             stdin.write_all(input.as_bytes()).unwrap();
             thread::sleep(Duration::from_millis(300));
             // SAFETY: signals the child just started, not waited for yet.
@@ -642,11 +655,35 @@ fn termination_signals_end_a_read_of_standard_input() {
             drop(stdin);
             assert_eq!(status.code(), Some(130), "signal {signal}, {args:?}");
             let mut printed = String::new();
-            let mut stdout = child.stdout.take().unwrap();
             stdout.read_to_string(&mut printed).unwrap();
             assert_eq!(printed, expected, "signal {signal}, {args:?}");
         }
     }
+}
+
+/// The signal is the status even when the reader left first.
+#[test]
+fn an_interrupted_read_answers_130_without_a_reader() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", home.path())
+        .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+        .arg("compress")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    drop(child.stdout.take());
+    stdin.write_all(b"first line\n").unwrap();
+    thread::sleep(Duration::from_millis(300));
+    // SAFETY: signals the child just started, not waited for yet.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    drop(stdin);
+    assert_eq!(status.code(), Some(130));
 }
 
 /// Past the size it compresses, an input is passed on as it comes: a reader

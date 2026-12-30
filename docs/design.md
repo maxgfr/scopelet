@@ -91,6 +91,9 @@ artifact goes without being read. A pass reads one artifact and removes one item
 at least, however slow the disk, so the cache comes down to its limit over the
 passes. It leaves a cache it sees for the first time alone for a day, and one
 with a folder that is a symbolic link altogether, and writes what it
+That file ends with a hash of its content: one that is damaged, or that an
+earlier version wrote without it, starts over, since an original is removed on
+its word.
 removed in `<cache>/last-clean`, whose date is the last pass;
 `SCOPELET_AUTO_CLEAN=0` turns it off. Every cleanup retains blobs referenced by surviving artifacts, and
 paging an artifact does not store it again. It reports the items and bytes it
@@ -123,7 +126,8 @@ On Unix, timeout/cancellation terminates the process group. Scopelet killed with
 SIGKILL, as a host aborts a command, takes the command's group with it: a small
 process outside of both groups waits on a pipe that closes with Scopelet, and is
 gone once the capture is over. A signal also ends a wait for standard input
-(`compress` then writes what it had read, for a second at most). A signal that comes while Scopelet
+(`compress` then writes what it had read as it was, uncompressed, for a second
+at most, and answers 130). A signal that comes while Scopelet
 writes its own output ends it at once, so a reader that stopped reading without
 leaving never holds it. Return codes are
 preserved, with 124/130 for timeout/interruption. A stream over the capture limit keeps its
@@ -131,7 +135,8 @@ first and its last 16 MiB, cut at line ends, while the command is drained: what
 it ends with says what became of it, and only the middle is lost. A line of its
 own marks the place in the saved original and in whatever is shown (`[... N lines
 (B bytes) left out here: ...]`, so later line labels are those of the saved
-original), the note that reports the incomplete capture says how many lines and
+original). It ranks with the first and last lines, in a listing with what the
+tool says about itself. The note that reports the incomplete capture says how many lines and
 bytes are missing from which stream and after which line, the exit status is
 preserved and completeness is false. Parse errors return raw references and the original command exit code. This is not a
 sandbox; use the host agent's permission boundaries. Stdout/stderr retain

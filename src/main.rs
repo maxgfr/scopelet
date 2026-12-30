@@ -590,23 +590,33 @@ fn execute(cli: Cli) -> Result<i32> {
             emit(bytes, false)
         };
         let bytes: &'static [u8] = bytes.leak();
-        if read.is_err() || bytes.len() > MAX_INPUT {
-            // Cut short, or too large to compress: passed on as it comes.
-            emit(bytes)?;
-            read?;
-            loop {
-                // As each read returns: the reader may be following it.
-                let chunk = input.read_some()?;
-                if chunk.is_empty() {
-                    return Ok(if cancelled() { 130 } else { 0 });
+        let work = || -> Result<()> {
+            if read.is_err() || bytes.len() > MAX_INPUT || cancelled() {
+                // Cut short, or too large to compress: passed on as it comes.
+                emit(bytes)?;
+                read?;
+                while !cancelled() {
+                    // As each read returns: the reader may be following it.
+                    let chunk = input.read_some()?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    emit(chunk)?;
                 }
-                emit(chunk)?;
+                return Ok(());
             }
+            pass_through_on_panic(vec![(bytes, false)], None, 0);
+            let output =
+                compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
+            emit(&output)?;
+            Ok(())
+        };
+        let worked = work();
+        // An interruption is the status, whether or not a reader is left.
+        if cancelled() {
+            return Ok(130);
         }
-        pass_through_on_panic(vec![(bytes, false)], None, 0);
-        let output = compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
-        emit(&output)?;
-        return Ok(if cancelled() { 130 } else { 0 });
+        return worked.map(|()| 0);
     }
     let store = Store::open(cli.cache_dir)?;
     match cli.command {
