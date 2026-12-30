@@ -141,6 +141,48 @@ fn install_preserves_other_hooks_is_idempotent_and_uninstall_removes_only_ours()
     let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(value, other);
 }
+/// An empty variable is an unset one, and a relative XDG directory is ignored,
+/// as the specification says; any other relative directory is made absolute. A
+/// hook written with a relative path fails in every other folder.
+#[test]
+fn hooks_are_installed_with_absolute_paths_whatever_the_environment_holds() {
+    for (xdg, config, codex, expected) in [
+        ("", None, "", (".config/scopelet", ".codex")),
+        ("relative", None, "", (".config/scopelet", ".codex")),
+        ("", Some(""), "", (".config/scopelet", ".codex")),
+        ("", Some("mine"), "theirs", ("work/mine", "work/theirs")),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let work = home.join("work");
+        fs::create_dir(&work).unwrap();
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("scopelet"));
+        command
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", xdg)
+            .env("XDG_CACHE_HOME", xdg)
+            .env("CODEX_HOME", codex)
+            .env_remove("SCOPELET_CACHE_DIR")
+            .env_remove("SCOPELET_CONFIG_DIR");
+        if let Some(config) = config {
+            command.env("SCOPELET_CONFIG_DIR", config);
+        }
+        let output = command
+            .args(["install", "--agent", "codex"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let hooks = fs::read_to_string(home.join(expected.1).join("hooks.json")).unwrap();
+        let config = home.join(expected.0);
+        assert!(
+            hooks.contains(&format!("SCOPELET_CONFIG_DIR='{}' ", config.display())),
+            "{hooks}"
+        );
+        assert!(config.join("bin/scopelet").is_file());
+    }
+}
+
 /// Installing edits the user's own settings file: its keys stay in the order
 /// they were written, at every depth, and a round trip gives the file back
 /// byte for byte. They were once all sorted alphabetically.

@@ -2,7 +2,7 @@
 use crate::{
     commands::Profile,
     compress,
-    store::{MAX_INPUT, digest},
+    store::{MAX_INPUT, digest, directory_in, xdg_directory},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -35,13 +35,12 @@ pub enum Preference {
 }
 
 pub(crate) fn root() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SCOPELET_CONFIG_DIR") {
-        return Ok(path.into());
+    if let Some(path) = directory_in("SCOPELET_CONFIG_DIR") {
+        return Ok(path);
     }
-    let home = std::env::var_os("HOME").context("HOME is required")?;
-    Ok(std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".config"))
+    let home = directory_in("HOME").context("HOME is required")?;
+    Ok(xdg_directory("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| home.join(".config"))
         .join("scopelet"))
 }
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
@@ -89,22 +88,18 @@ pub fn set_mode(mode: Preference) -> Result<()> {
     write_atomic(&root()?.join("mode.json"), &serde_json::to_vec(&mode)?)
 }
 fn host_file(agent: Agent) -> Result<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is required")?);
+    let home = directory_in("HOME").context("HOME is required")?;
     Ok(match agent {
-        Agent::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
+        Agent::Claude => directory_in("CLAUDE_CONFIG_DIR")
             .unwrap_or_else(|| home.join(".claude"))
             .join("settings.json"),
-        Agent::Codex => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
+        Agent::Codex => directory_in("CODEX_HOME")
             .unwrap_or_else(|| home.join(".codex"))
             .join("hooks.json"),
         // OpenCode honours OPENCODE_CONFIG_DIR, then the XDG config root.
-        Agent::Opencode => std::env::var_os("OPENCODE_CONFIG_DIR")
-            .map(PathBuf::from)
+        Agent::Opencode => directory_in("OPENCODE_CONFIG_DIR")
             .unwrap_or_else(|| {
-                std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
+                xdg_directory("XDG_CONFIG_HOME")
                     .unwrap_or_else(|| home.join(".config"))
                     .join("opencode")
             })

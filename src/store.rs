@@ -142,14 +142,28 @@ pub fn artifact_schema(bytes: &[u8]) -> Result<u32> {
         .schema_version)
 }
 
+/// The directory an environment variable names, made absolute: hooks written
+/// with it run in any folder. An empty variable is an unset one.
+pub(crate) fn directory_in(variable: &str) -> Option<PathBuf> {
+    let path = std::env::var_os(variable).filter(|path| !path.is_empty())?;
+    std::path::absolute(path).ok()
+}
+
+/// An XDG base directory. A relative one is invalid and ignored, as the
+/// specification says and the launcher does.
+pub(crate) fn xdg_directory(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// The cache directory: `path`, else `SCOPELET_CACHE_DIR`, else
 /// `$XDG_CACHE_HOME/scopelet`, else `~/.cache/scopelet`. Nothing is created.
 pub fn cache_root(path: Option<PathBuf>) -> PathBuf {
-    path.or_else(|| std::env::var_os("SCOPELET_CACHE_DIR").map(PathBuf::from))
+    path.or_else(|| directory_in("SCOPELET_CACHE_DIR"))
         .unwrap_or_else(|| {
-            let base = std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            let base = xdg_directory("XDG_CACHE_HOME")
+                .or_else(|| directory_in("HOME").map(|h| h.join(".cache")))
                 .unwrap_or_else(std::env::temp_dir);
             base.join("scopelet")
         })
