@@ -149,6 +149,14 @@ pub(crate) fn encode(
     limit: usize,
 ) -> Option<String> {
     let (columns, fixed) = columns(data);
+    // Records that are all the same take one line, however many they are.
+    if columns.is_empty()
+        && !partial
+        && let Some(text) = csv_table(data, indices, partial, &columns, &fixed, "table")
+        && text.len() <= limit
+    {
+        return Some(text);
+    }
     let table = table(data, indices, partial, &columns, &fixed)?;
     encoding::size(&table, limit.saturating_sub(7))?;
     if let Some(text) = csv_table(data, indices, partial, &columns, &fixed, "table")
@@ -182,7 +190,11 @@ fn csv_table(
     fn value<'r>(record: &'r Record, key: &str) -> Option<&'r Value> {
         record.value.as_ref()?.as_object()?.get(key)
     }
-    let mut text = format!("{label} {}", names(columns)?);
+    let mut text = label.to_owned();
+    if !columns.is_empty() {
+        text.push(' ');
+        text.push_str(&names(columns)?);
+    }
     if partial {
         text.push_str(&format!(
             " rows={}/{} indices={}",
@@ -197,7 +209,7 @@ fn csv_table(
     if let Some(first) = data.records.first() {
         constants(fixed, |key| value(first, key), &mut text)?;
     }
-    for &i in indices {
+    for &i in indices.iter().filter(|_| !columns.is_empty()) {
         let record = &data.records[i];
         let cells: Vec<&Value> = columns
             .iter()
@@ -530,8 +542,9 @@ pub(crate) fn projection(
 pub(crate) fn envelope(value: &Value, limit: usize) -> Option<String> {
     let object = value.as_object()?;
     let (key, items) = dominant(value)?;
-    // A row takes a byte at least: too many of them are not copied to see it.
-    if items.len() > limit {
+    // A row takes a byte at least, unless they are all the same: too many of
+    // them are not copied to see it.
+    if items.len() > limit && items.iter().any(|item| *item != items[0]) {
         return None;
     }
     let first = items[0].as_object()?;

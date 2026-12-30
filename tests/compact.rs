@@ -4401,3 +4401,28 @@ fn the_location_of_an_error_stays_apart_from_those_of_warnings() {
     assert!(text.contains(" error[E0308]: mismatched types\n"), "{text}");
     assert!(text.contains(" --> src/lib.rs:155:9\n"), "{text}");
 }
+
+/// Records that are all the same are one line of constants and their number,
+/// however many they are: nothing is left out.
+#[test]
+fn identical_records_are_counted_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = r#"{"level":"info","msg":"all good","status":200}"#;
+    let raw = format!("{row}\n").repeat(2000);
+    let text = compress(dir.path(), raw.as_bytes(), 1024);
+    assert!(first_line(&text).ends_with(" complete]\n"), "{text}");
+    let body = text.split_once('\n').unwrap().1;
+    assert_eq!(
+        body,
+        "table rows=2000\nconstant level=info,msg=all good,status=200\n"
+    );
+    let raw = format!(
+        "{{\"kind\":\"List\",\"items\":[{}{row}]}}",
+        format!("{row},").repeat(999)
+    );
+    let text = compress(dir.path(), raw.as_bytes(), 1024);
+    assert!(
+        text.contains("\ntable=/items rows=1000\nconstant "),
+        "{text}"
+    );
+}
