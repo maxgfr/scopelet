@@ -527,3 +527,56 @@ fn an_offset_that_would_page_nothing_is_rejected() {
         json(&cli(dir.path(), args));
     }
 }
+
+/// What a query saved can be read back, as deep as an original may be.
+#[test]
+fn the_deepest_json_original_is_read_back_from_its_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deep.json");
+    let deep = format!("{}1{}", "[".repeat(126), "]".repeat(126));
+    std::fs::write(&file, &deep).unwrap();
+    let path = file.to_str().unwrap();
+    let query = ["query", "--file", path, "--format", "json"];
+    let output = cli(dir.path(), &query);
+    assert!(output.status.success(), "{output:?}");
+    // The view is as deep as its artifact, and `serde_json` has its limit.
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let start = printed.find("artifact:").unwrap();
+    let artifact = &printed[start..start + "artifact:".len() + 64];
+    for args in [
+        &["expand", artifact][..],
+        &["expand", artifact, "--manifest"],
+        &["expand", artifact, "--find", "1"],
+    ] {
+        let output = cli(dir.path(), args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let output = cli(dir.path(), &["expand", artifact]);
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let printed: String = printed.split_whitespace().collect();
+    // The elements of the outer array are the records.
+    let record = format!("\"value\":{}}}", &deep[1..deep.len() - 1]);
+    assert!(printed.contains(&record), "{printed}");
+}
+
+/// A record that fits the budget with the notes it needs is shown, at every
+/// size around the limit.
+#[test]
+fn a_record_is_blocked_only_when_it_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().into())).unwrap();
+    let mut last = (0, false);
+    for length in (100..1000).step_by(20) {
+        let blob = store.put("blob", "7".repeat(length).as_bytes()).unwrap();
+        let output = cli(dir.path(), &["expand", &blob, "--max-bytes", "1024"]);
+        assert!(output.stdout.len() <= 1024, "{}", output.stdout.len());
+        let blocked = json(&output)["blocked_record"].is_number();
+        assert!(!last.1 || blocked, "{length} fits, a shorter one did not");
+        if !blocked {
+            last.0 = output.stdout.len();
+        }
+        last.1 = blocked;
+    }
+    assert!(last.1, "nothing was blocked");
+    assert!(last.0 > 1000, "blocked past {} bytes", last.0);
+}

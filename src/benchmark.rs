@@ -26,7 +26,7 @@ pub fn offline() -> Result<serde_json::Value> {
                 pointer: "/status".into(),
                 equals: json!("failed"),
             },
-            Operation::Count,
+            Operation::Count {},
         ],
     )?;
     ensure!(

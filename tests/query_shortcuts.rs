@@ -417,3 +417,60 @@ fn a_saved_empty_answer_is_not_reused_for_a_changed_file() {
         );
     }
 }
+
+/// A pattern reads the whole text: `\A` is its beginning, not each line's, and
+/// blank lines are found together.
+#[test]
+fn a_regex_finds_the_lines_it_matches_in_the_whole_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let lines = |text: &str, pattern: &str| -> Vec<(u64, u64)> {
+        std::fs::write(&path, text).unwrap();
+        let view = ok(cli(
+            dir.path(),
+            &[
+                "query",
+                "--file",
+                path.to_str().unwrap(),
+                "--regex",
+                "--find",
+                pattern,
+                "--context",
+                "0",
+            ],
+        ));
+        let line = |r: &Value, key: &str| r[key].as_u64().unwrap();
+        let records = view["records"].as_array().unwrap();
+        records
+            .iter()
+            .map(|r| (line(r, "start_line"), line(r, "end_line")))
+            .collect()
+    };
+    let text = "foo\ngap\n\n\ngap\nfoo\n";
+    assert_eq!(lines(text, r"\Afoo|^\n\n"), [(1, 1), (3, 4)]);
+    assert_eq!(lines(text, r"\Afoo"), [(1, 1)]);
+    assert_eq!(lines("x\nx", r"x\z"), [(2, 2)]);
+    assert_eq!(lines(text, "^foo$"), [(1, 1), (6, 6)]);
+    assert_eq!(lines(text, r"^\s*$"), [(3, 4)]);
+    assert_eq!(lines(text, "^$"), [(3, 4)]);
+    assert_eq!(lines("a\r\n\r\nb\r\n", "^$"), [(2, 2)]);
+    assert_eq!(lines("a\nb", "x*"), [(1, 2)]);
+}
+
+#[test]
+fn operations_without_parameters_reject_unknown_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = events(dir.path());
+    for (operation, valid) in [
+        (json!({"op":"count"}), true),
+        (json!({"op":"unique"}), true),
+        (json!({"op":"count","equals":0}), false),
+        (json!({"op":"unique","pointer":"/suite"}), false),
+    ] {
+        let spec = dir.path().join("spec.json");
+        let request = json!({"version":1,"source":{"type":"file","path":file,"format":"jsonl"},"operations":[operation]});
+        std::fs::write(&spec, request.to_string()).unwrap();
+        let output = cli(dir.path(), &["query", "--spec", spec.to_str().unwrap()]);
+        assert_eq!(output.status.success(), valid, "{operation}: {output:?}");
+    }
+}

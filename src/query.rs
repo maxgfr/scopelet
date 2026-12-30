@@ -53,7 +53,7 @@ fn streamable(operations: &[Operation]) -> bool {
     let Some((last, filters)) = operations.split_last() else {
         return false;
     };
-    (matches!(last, Operation::Count)
+    (matches!(last, Operation::Count {})
         || matches!(last, Operation::Group { pointer, .. } if valid_pointer(pointer))
         || filter(last))
         && filters.iter().all(filter)
@@ -68,7 +68,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
     let text = std::str::from_utf8(&raw)
         .context("text and JSON sources must be UTF-8; original bytes are saved in cache")?;
     let filters = match operations.split_last() {
-        Some((Operation::Count | Operation::Group { .. }, filters)) => filters,
+        Some((Operation::Count {} | Operation::Group { .. }, filters)) => filters,
         _ => operations,
     };
     let last = operations.last().unwrap();
@@ -126,7 +126,7 @@ fn aggregate(path: &str, operations: &[Operation], store: &Store) -> Result<Data
         }],
         records: match last {
             Operation::Filter { .. } => sources::Parsed::Jsonl(rows).records(&name, blob),
-            Operation::Count => vec![Record::derived(json!({"count":count}))],
+            Operation::Count {} => vec![Record::derived(json!({"count":count}))],
             Operation::Group { order, .. } => pipeline::group_records(groups, *order),
             _ => unreachable!(),
         },

@@ -106,7 +106,7 @@ fn references_in(bytes: &[u8]) -> Result<Vec<String>> {
     use crate::model::{Dataset, DatasetRef};
     Ok(match artifact_schema(bytes)? {
         1 => {
-            let data: Dataset = serde_json::from_slice(bytes)?;
+            let data: Dataset = read_artifact(bytes)?;
             data.snapshots
                 .into_iter()
                 .map(|s| s.blob)
@@ -114,7 +114,7 @@ fn references_in(bytes: &[u8]) -> Result<Vec<String>> {
                 .collect()
         }
         2 => {
-            let data: DatasetRef = serde_json::from_slice(bytes)?;
+            let data: DatasetRef = read_artifact(bytes)?;
             data.snapshots
                 .into_iter()
                 .map(|s| s.blob)
@@ -123,6 +123,48 @@ fn references_in(bytes: &[u8]) -> Result<Vec<String>> {
         }
         version => bail!("unsupported artifact schema {version}"),
     })
+}
+
+/// Levels of nesting an artifact may have: those of a JSON original, which
+/// `serde_json` limits to 128, inside those the artifact and the operations add.
+const ARTIFACT_DEPTH: usize = 160;
+
+/// Parse an artifact. A record can be nested as deep as an original may be, so
+/// the artifact around it may be deeper than `serde_json` reads by default: it
+/// is then read again, within a bound that keeps the parser's stack small.
+fn read_artifact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let error = match serde_json::from_slice(bytes) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if !(128..=ARTIFACT_DEPTH).contains(&nesting(bytes)) {
+        return Err(error.into());
+    }
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    parser.disable_recursion_limit();
+    let value = T::deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value)
+}
+
+/// The deepest nesting of arrays and objects in JSON bytes.
+fn nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for byte in bytes {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 /// The schema version of dataset artifact bytes, read before their body.
@@ -709,16 +751,14 @@ impl Store {
         use crate::model::{Dataset, DatasetRef};
         match artifact_schema(bytes)? {
             1 => {
-                let mut data: Dataset =
-                    serde_json::from_slice(bytes).context("invalid dataset artifact")?;
+                let mut data: Dataset = read_artifact(bytes).context("invalid dataset artifact")?;
                 if !records {
                     data.records.clear();
                 }
                 Ok(data)
             }
             2 => {
-                let head: DatasetRef =
-                    serde_json::from_slice(bytes).context("invalid dataset artifact")?;
+                let head: DatasetRef = read_artifact(bytes).context("invalid dataset artifact")?;
                 let from = &head.records_from;
                 let records = if records {
                     ensure!(

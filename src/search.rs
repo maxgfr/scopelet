@@ -117,8 +117,9 @@ impl Search {
             let text = std::mem::take(&mut r.text);
             let lines: Vec<_> = text.split_inclusive('\n').collect();
             let mut spans: Vec<(usize, usize)> = Vec::new();
+            let matched = self.matched(&text, &lines);
             for (i, line) in lines.iter().enumerate() {
-                if self.line(line)
+                if matched[i]
                     || shown && self.line(&crate::clean::without_escapes(line))
                     || rewritten && self.line(&crate::compress::shown_line(line).0)
                 {
@@ -142,6 +143,42 @@ impl Search {
             out.extend(windows(&r, &lines, spans));
         }
         out
+    }
+    /// Which `lines` of `text` hold a match, or part of one. Matches are found in
+    /// the whole text, where `\A` is its beginning only and blank lines can be
+    /// matched together; a line one of them ends in is searched on its own.
+    fn matched(&self, text: &str, lines: &[&str]) -> Vec<bool> {
+        let mut matched = vec![false; lines.len()];
+        for pattern in &self.patterns {
+            // The line looked at, where it starts and where the search resumes.
+            let (mut line, mut start, mut at) = (0, 0, 0);
+            while let Some(m) = pattern.find_at(text, at) {
+                while line < lines.len() && start + lines[line].len() <= m.start() {
+                    start += lines[line].len();
+                    line += 1;
+                }
+                if line == lines.len() {
+                    break;
+                }
+                if m.is_empty() && !has_room(text, m.start()) {
+                    // Between `\r` and `\n`: the next line may still match.
+                    at = m.start() + 1;
+                    continue;
+                }
+                let (mut last, mut end) = (line, start + lines[line].len());
+                matched[last] = true;
+                while end < m.end() {
+                    last += 1;
+                    end += lines[last].len();
+                    matched[last] = true;
+                }
+                at = start + lines[line].len();
+                if at == text.len() {
+                    break;
+                }
+            }
+        }
+        matched
     }
     /// The lines of a JSON original that hold a match in what a view shows of
     /// it. Only for a text without any match of its own: what a pattern finds
@@ -210,13 +247,17 @@ fn windows(record: &Record, lines: &[&str], spans: Vec<(usize, usize)>) -> Vec<R
 /// terminator, nor behind the last one, where no line follows (`^$` in
 /// `alpha\n`).
 fn found(pattern: &Regex, text: &str) -> bool {
+    pattern
+        .find_iter(text)
+        .any(|m| !m.is_empty() || has_room(text, m.start()))
+}
+
+/// Whether an empty match at this offset is in a line.
+fn has_room(text: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
-    pattern.find_iter(text).any(|m| {
-        let at = m.start();
-        let behind = at == bytes.len() && (at == 0 || bytes[at - 1] == b'\n');
-        let inside = at > 0 && bytes[at - 1] == b'\r' && bytes.get(at) == Some(&b'\n');
-        !m.is_empty() || !behind && !inside
-    })
+    let behind = at == bytes.len() && (at == 0 || bytes[at - 1] == b'\n');
+    let inside = at > 0 && bytes[at - 1] == b'\r' && bytes.get(at) == Some(&b'\n');
+    !behind && !inside
 }
 
 /// Whether a match needs more than one line. Blank lines are matched one by

@@ -692,7 +692,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     operations.push(Operation::Project { pointers: project });
                 }
                 if unique {
-                    operations.push(Operation::Unique);
+                    operations.push(Operation::Unique {});
                 }
                 if let Some(pointer) = group {
                     // A shortcut answers "which are most common": largest first.
@@ -702,7 +702,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     });
                 }
                 if count {
-                    operations.push(Operation::Count);
+                    operations.push(Operation::Count {});
                 }
                 Request {
                     version: 1,

@@ -3,7 +3,7 @@ use crate::store::Store;
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct View {
     pub schema_version: u32,
     pub artifact: String,
@@ -133,7 +133,19 @@ fn paginate(
         };
         let remaining = budget.saturating_sub(encoded_size + 257);
         let Some(size) = crate::encoding::size(record, remaining) else {
+            // That reserve is for the notes of a page of records: a first one
+            // that fits with its own is shown.
             if view.records.is_empty() {
+                let alone = budget.saturating_sub(encoded_size);
+                if crate::encoding::size(record, alone).is_some() {
+                    view.records.push(record.clone());
+                    let whole = record.omitted_lines.is_none();
+                    let candidate = finish(view.clone(), offset, whole);
+                    if serde_json::to_vec(&candidate)?.len() < budget {
+                        return Ok(candidate);
+                    }
+                    view.records.clear();
+                }
                 view.blocked_record = Some(offset);
             }
             break;
@@ -143,6 +155,17 @@ fn paginate(
         view.records.push(record.clone());
         abridged |= view.records.last().unwrap().omitted_lines.is_some();
     }
+    let view = finish(view, offset, !abridged);
+    ensure!(
+        serde_json::to_vec(&view)?.len() < budget,
+        "metadata exceeds output budget; increase max_bytes"
+    );
+    Ok(view)
+}
+
+/// The counts and notes of a view whose records are chosen; `whole` when none
+/// of them is abridged.
+fn finish(mut view: View, offset: usize, whole: bool) -> View {
     view.shown_records = view.records.len();
     view.omitted_records = view.total_records - view.shown_records;
     view.next_offset =
@@ -157,13 +180,9 @@ fn paginate(
                 .into(),
         );
     }
-    view.display_complete = offset == 0 && view.shown_records == view.total_records && !abridged;
+    view.display_complete = offset == 0 && view.shown_records == view.total_records && whole;
     if !view.display_complete {
         view.notes.push("Partial view. Expand the artifact to page records, or its blob references for exact source bytes.".into());
     }
-    ensure!(
-        serde_json::to_vec(&view)?.len() < budget,
-        "metadata exceeds output budget; increase max_bytes"
-    );
-    Ok(view)
+    view
 }

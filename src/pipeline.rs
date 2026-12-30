@@ -157,7 +157,7 @@ fn transform(records: Vec<Record>, op: &Operation) -> Result<Vec<Record>> {
                 })
                 .collect()
         }
-        Operation::Count => Ok(vec![Record::derived(json!({"count": records.len()}))]),
+        Operation::Count {} => Ok(vec![Record::derived(json!({"count": records.len()}))]),
         Operation::Group {
             pointer: path,
             order,
@@ -170,7 +170,7 @@ fn transform(records: Vec<Record>, op: &Operation) -> Result<Vec<Record>> {
             }
             Ok(group_records(groups, *order))
         }
-        Operation::Unique => {
+        Operation::Unique {} => {
             let mut seen = BTreeSet::new();
             Ok(records
                 .into_iter()

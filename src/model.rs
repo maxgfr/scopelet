@@ -104,7 +104,7 @@ pub enum Operation {
     Project {
         pointers: Vec<String>,
     },
-    Count,
+    Count {},
     Group {
         pointer: String,
         /// `key` (default) sorts groups by key; `count` by decreasing count,
@@ -112,7 +112,7 @@ pub enum Operation {
         #[serde(default)]
         order: GroupOrder,
     },
-    Unique,
+    Unique {},
     Read {
         start: usize,
         end: usize,
