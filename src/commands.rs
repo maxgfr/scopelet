@@ -327,7 +327,6 @@ fn known_tool(args: &[String]) -> bool {
         }
         Some("vitest") => second == "run",
         Some("prettier") => has("--check"),
-        // `--ui` and `--debug` open a window and wait for it.
         // `--ui`, `--ui-port`/`--ui-host` (UI mode) and `--debug` open a
         // window and wait for it.
         Some("playwright") => {
@@ -378,6 +377,30 @@ fn runs_application(args: &[String]) -> bool {
         ) || a == "--debug-jvm"
             || a.starts_with("-Dmaven.surefire.debug")
             || a.starts_with("-Dmaven.failsafe.debug")
+    })
+}
+
+/// Whether a Python script and its arguments start a server or a console
+/// (`manage.py runserver`, `server.py`, `main.py --reload`): it never ends, and
+/// what it prints would be held back until then.
+fn python_serves(args: &[String]) -> bool {
+    let script = args.first().map_or("", |a| name(a));
+    matches!(
+        script,
+        "app.py" | "server.py" | "serve.py" | "wsgi.py" | "asgi.py" | "worker.py" | "bot.py"
+    ) || args[1..].iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "runserver"
+                | "runserver_plus"
+                | "serve"
+                | "shell"
+                | "shell_plus"
+                | "dbshell"
+                | "worker"
+                | "--serve"
+                | "--reload"
+        )
     })
 }
 
@@ -493,7 +516,7 @@ pub fn profile(args: &[String]) -> Option<Profile> {
                 ) && !pytest_loops(args))
                 .then_some(Profile::Tests)
             } else {
-                second.ends_with(".py").then_some(Profile::Tests)
+                (second.ends_with(".py") && !python_serves(&args[1..])).then_some(Profile::Tests)
             }
         }
         "pytest" if pytest_loops(args) => None,

@@ -453,7 +453,8 @@ force. Watch/debug/interactive forms (`--watch`, `--watchAll`, `--watch-path`,
 --ui`/`--ui-port`/`--ui-host`/`--debug`, `--pdb`, pytest's `--trace`,
 `--debug-jvm`, `-Dmaven.surefire.debug`, `--interactive`; `-f` in a cluster such as `pytest -xf` too, `--watch=false`
 too since Node keeps watching with it, Jest's `--watchAll=false` not),
-applications that are run (`dotnet` other than `test` and `build`, Gradle and
+applications that are run (a Python script that serves, `manage.py runserver`
+or `server.py`, `dotnet` other than `test` and `build`, Gradle and
 Maven with a `run`, `bootRun` or `dev` task) and unrecognized syntax stay
 native. Every eligible command executes once; stdout/stderr and process status
 remain independent of presentation.
