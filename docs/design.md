@@ -792,8 +792,10 @@ time of day (`2026-12-01 07:00:12`) is not a `path:N:`: a log line stays whole.
 **Listings.** A `find`, `git ls-files`, `ls -R` or `tree` listing too long to
 show whole summarizes each directory of more than eight entries as `DIR/
 files=N ext=E:n,...` (four extensions, then `+K`) before its first entry, and
-shows only its first and last entries; smaller directories stay whole. A
-listing that fits is not folded, whatever directories it names. Lines half of
+shows only its first and last entries; smaller directories stay whole. Where the
+budget cuts it, what the tool prints about itself (`find: ...: Permission
+denied`) and the last line (`tree`'s total) are still shown behind the cut, in a
+quarter of the budget at most. A listing that fits is not folded, whatever directories it names. Lines half of
 which hold a colon (`rg` without `-n`) are matches, not a listing.
 
 **Installs.** The install profile (2 KiB) shows diagnostics, their context, the

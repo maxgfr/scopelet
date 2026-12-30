@@ -4033,3 +4033,87 @@ fn no_output_and_no_command_line_makes_scopelet_fail() {
     }
     assert!(views * 10 > cases, "{views} views of {cases}");
 }
+
+/// What a listing could not read and the total it ends with are in view, as
+/// for a search: without them the listing looks whole.
+#[test]
+fn a_cut_listing_keeps_its_errors_and_its_last_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut find: String = (0..20)
+        .map(|i| format!("./big/{}.rs\n", letters(i)))
+        .collect();
+    for i in 0..500 {
+        let name = letters(i);
+        find.push_str(&format!("./some/long/{name}/deeper/a.rs\n"));
+        if i == 400 {
+            find.push_str("find: ./some/locked: Permission denied\n");
+        }
+    }
+    find.push_str("./last/of/all.rs\n");
+    let text = anchored(dir.path(), &find, Some(Profile::Search), &[]);
+    assert!(text.contains(" files=20 "), "{text}");
+    assert!(
+        text.contains("422 find: ./some/locked: Permission denied\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("./last/of/all.rs\n"), "{text}");
+    assert!(text.len() <= Profile::Search.budget(), "{}", text.len());
+
+    // Errors by the hundred leave most of the view to the listing.
+    let mut locked = find.clone();
+    for i in 0..400 {
+        locked.push_str(&format!("find: ./no/{}: Permission denied\n", letters(i)));
+    }
+    let text = anchored(dir.path(), &locked, Some(Profile::Search), &[]);
+    assert!(text.len() <= Profile::Search.budget(), "{}", text.len());
+    assert!(text.contains(" files=20 "), "{text}");
+    let errors = text.matches("Permission denied").count();
+    assert!((10..100).contains(&errors), "{errors}\n{text}");
+    let last = format!("find: ./no/{}: Permission denied\n", letters(399));
+    assert!(text.ends_with(&last), "{text}");
+
+    let mut tree = String::from(".\n");
+    for i in 0..400 {
+        let name = letters(i);
+        tree.push_str(&format!("├── d{name}\n│   ├── {name}.rs\n│   └── o.rs\n"));
+    }
+    tree.push_str("├── big\n");
+    for i in 0..20 {
+        tree.push_str(&format!("│   ├── {}.rs\n", letters(i)));
+    }
+    tree.push_str("\n401 directories, 820 files\n");
+    let text = anchored(dir.path(), &tree, Some(Profile::Search), &[]);
+    assert!(text.contains(" 401 directories, 820 files\n"), "{text}");
+    assert_eq!(original(dir.path(), &text), tree.as_bytes());
+
+    // `ls -R` prints an error between the names of a directory.
+    let mut ls = String::from(".:\nsrc\n\n./src:\n");
+    for i in 0..800 {
+        ls.push_str(&format!("module_{}.py\n", letters(i)));
+        if i == 300 {
+            ls.push_str("ls: ./src/locked: Permission denied\n");
+        }
+    }
+    let text = anchored(dir.path(), &ls, Some(Profile::Search), &[]);
+    assert!(text.contains(" files=800 ext=py:800\n"), "{text}");
+    assert!(
+        text.contains("ls: ./src/locked: Permission denied"),
+        "{text}"
+    );
+}
+
+/// `-12-` in a file name reads as a context line of `grep -n`: one such path
+/// and no directory of the listing was summarized any more.
+#[test]
+fn a_dated_file_name_does_not_hide_that_a_text_is_a_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw: String = (0..900)
+        .map(|i| format!("./src/components/{}.tsx\n", letters(i)))
+        .collect();
+    raw.push_str("./_posts/2026-12-01-title.md\n");
+    let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    assert!(
+        text.contains("./src/components/ files=900 ext=tsx:900\n"),
+        "{text}"
+    );
+}

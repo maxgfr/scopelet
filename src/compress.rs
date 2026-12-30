@@ -2180,7 +2180,7 @@ fn parse_listing(views: &[Cow<'_, str>]) -> Option<Vec<ListingLine>> {
         .map(|v| v.as_ref())
         .filter(|v| !v.trim().is_empty())
         .collect();
-    if nonblank.len() < 2 || nonblank.iter().any(|v| search_line(v, |_| true).is_some()) {
+    if nonblank.len() < 2 || nonblank.iter().any(|v| search_line(v, |_| false).is_some()) {
         return None;
     }
     let tree = nonblank.iter().filter(|v| v.contains("── ")).count() * 2 >= nonblank.len();
@@ -2230,7 +2230,11 @@ fn parse_listing(views: &[Cow<'_, str>]) -> Option<Vec<ListingLine>> {
                         return other(view);
                     }
                     match &directory {
-                        Some(d) if !view.trim().is_empty() && !view.starts_with("total ") => {
+                        Some(d)
+                            if !view.trim().is_empty()
+                                && !view.starts_with("total ")
+                                && !SEARCH_ERROR.is_match(view) =>
+                        {
                             entry(d, view)
                         }
                         _ => other(view),
@@ -2279,7 +2283,6 @@ fn extension(name: &str) -> &str {
 /// omitted lines), or None when the text is not a listing or no directory
 /// folds.
 fn listing_view(record: &Record, available: usize, bare: bool) -> Option<(String, usize, usize)> {
-    use std::fmt::Write;
     let views: Vec<Cow<'_, str>> = record
         .text
         .split_inclusive('\n')
@@ -2332,9 +2335,61 @@ fn listing_view(record: &Record, available: usize, bare: bool) -> Option<(String
     } else {
         format!("{}:", record.source)
     };
+    let n = lines.len();
+    let fits = |available: usize| fill_listing(&views, &hidden, &summary, &source, base, available);
+    let (mut body, mut shown, cut) = fits(available);
+    if cut < n {
+        // What the search could not read and what it ends with are said behind
+        // the cut, in a quarter of the view at most: without them a listing
+        // looks whole. The last line comes first in line for that room.
+        let label = |i: usize| {
+            format!(
+                "{source}{} {}\n",
+                base + i,
+                views[i].trim_end_matches(['\n', '\r'])
+            )
+        };
+        let last = (0..n).rev().find(|&i| !views[i].trim().is_empty());
+        let errors = (0..n).filter(|&i| !hidden.get(i) && SEARCH_ERROR.is_match(&views[i]));
+        let mut room = available / 4;
+        let mut closing: Vec<(usize, String)> = Vec::new();
+        for i in last.into_iter().chain(errors) {
+            let line = label(i);
+            if line.len() > room {
+                continue;
+            }
+            if closing.first().is_none_or(|&(last, _)| last != i) {
+                room -= line.len();
+                closing.push((i, line));
+            }
+        }
+        closing.sort_unstable_by_key(|&(i, _)| i);
+        let reserved: usize = closing.iter().map(|(_, line)| line.len()).sum();
+        let cut;
+        (body, shown, cut) = fits(available - reserved);
+        for (_, line) in closing.iter().filter(|&&(i, _)| i >= cut) {
+            body.push_str(line);
+            shown += 1;
+        }
+    }
+    (!body.is_empty()).then(|| (body, shown, n - shown))
+}
+
+/// The lines of a listing that are not `hidden`, in order, cut where
+/// `available` ends: the text, how many of its lines it shows and the first
+/// one it does not reach.
+fn fill_listing(
+    views: &[Cow<'_, str>],
+    hidden: &Bits,
+    summary: &HashMap<usize, String>,
+    source: &str,
+    base: usize,
+    available: usize,
+) -> (String, usize, usize) {
+    use std::fmt::Write;
     let mut body = String::new();
     let (mut shown, mut i) = (0, 0);
-    let n = lines.len();
+    let n = views.len();
     while i < n {
         if hidden.get(i) {
             i += 1;
@@ -2379,13 +2434,14 @@ fn listing_view(record: &Record, available: usize, bare: bool) -> Option<(String
             }
             body.push_str(&part);
             shown += end - i;
+            i = end;
             break;
         }
         body.push_str(&part);
         shown += j + 1 - i;
         i = j + 1;
     }
-    (!body.is_empty()).then(|| (body, shown, n - shown))
+    (body, shown, i)
 }
 
 /// Matches of one file a search shows before other files' later
