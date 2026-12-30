@@ -3626,3 +3626,18 @@ fn compress_stops_when_terminated_while_it_passes_its_input_on() {
     drop(input);
     assert_eq!(child.wait().unwrap().code(), Some(130));
 }
+
+/// A preview is known by its marker too: it is never remembered as an output
+/// the conversation was shown.
+#[test]
+fn a_marked_preview_is_never_a_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let preview = format!(
+        "<persisted-output>\n{}</persisted-output>",
+        "preview\n".repeat(400)
+    );
+    for _ in 0..2 {
+        let event = bash_result("marked-preview", "grep x y", &preview);
+        assert_eq!(hook(dir.path(), "claude", event), json!({}));
+    }
+}

@@ -992,7 +992,10 @@ fn claude_result(event: &Value, cache: Cache<'_>) -> Result<Value> {
     if let Some(before) = &state {
         for (i, field) in fields.iter().enumerate() {
             let raw = output[*field].as_str().unwrap();
-            if raw.len() <= compress::SMALL || raw.len() > MAX_INPUT {
+            if raw.len() <= compress::SMALL
+                || raw.len() > MAX_INPUT
+                || compress::is_preview(raw.as_bytes())
+            {
                 continue;
             }
             let hash = digest(raw.as_bytes());

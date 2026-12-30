@@ -146,6 +146,9 @@ pub(crate) fn without_escapes(text: &str) -> String {
                     i += 1;
                 }
             }
+            // Private two-byte sequences programs do print: save and restore the
+            // cursor, the keypad modes; and `c`, a full reset.
+            Some(b'7' | b'8' | b'=' | b'>' | b'c') => i += 1,
             Some(b) if (0x40..=0x5f).contains(b) => i += 1,
             _ => {}
         }

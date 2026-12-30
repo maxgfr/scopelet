@@ -15,7 +15,8 @@ Unknown request fields fail.
 Source loading owns scope and freshness. A dataset carries full records,
 snapshots, the number of examined files/streams and observed skip counts.
 Filesystem ignores define the search domain; ignored descendants are not
-enumerated and their count is not guessed. Read failures and resource caps make
+enumerated and their count is not guessed. An include glob picks files inside
+that domain and never widens it to a hidden or ignored one. Read failures and resource caps make
 the scan incomplete. A repository is enumerated in path order from metadata,
 and the file and byte caps apply in that order; files are then read, checked,
 hashed and searched on up to eight worker threads (`SCOPELET_WORKERS` sets the
@@ -122,7 +123,7 @@ On Unix, timeout/cancellation terminates the process group. Scopelet killed with
 SIGKILL, as a host aborts a command, takes the command's group with it: a small
 process outside of both groups waits on a pipe that closes with Scopelet, and is
 gone once the capture is over. A signal also ends a wait for standard input
-(`compress` then writes what it had read). A signal that comes while Scopelet
+(`compress` then writes what it had read, for a second at most). A signal that comes while Scopelet
 writes its own output ends it at once, so a reader that stopped reading without
 leaving never holds it. Return codes are
 preserved, with 124/130 for timeout/interruption. A stream over the capture limit keeps its
@@ -273,7 +274,7 @@ of a Grep in `content` mode (compressed as search results; its
 keeps all other fields. The Grep shape was captured from Claude Code 2.1.296
 (`tests/fixtures/claude_grep_*.json`); a live run confirmed the model receives
 the replaced text. Results carrying a nonempty `persistedOutputPath` or positive
-`persistedOutputSize` pass through before Claude renders its own preview, so the
+`persistedOutputSize`, or a stream that is such a preview, pass through before Claude renders its own preview, so the
 host cannot truncate an already compressed view again. Failure events without
 a replaceable result and unknown host/tool shapes pass through unchanged.
 OpenCode has no hook protocol; a generated OpenCode 2 plugin file mutates the
@@ -607,7 +608,8 @@ and veto. The output is restored to source order.
 A stack frame or location that is not folded ranks with the diagnostic it
 locates, among the first diagnostics, when the nearest nontrivial line above
 it, within three lines, is the first diagnostic of its template: rustc's `--> file:line:col` under its `error[...]` line, a trace's
-first frame under its exception. Ranked with context, the error's location
+first frame under its exception. Such a line never folds with other locations by
+template, those of the warnings in the same file included. Ranked with context, the error's location
 was lost among the locations of a flood of warnings, each with its own
 `-->`: a build of 2,000 warnings and one error kept the error and dropped
 where it was. The rule does not chain, so a Java or Python trace lifts one
@@ -759,7 +761,8 @@ the `=== RUN`, `=== CONT` or `=== NAME` line above it and to the tests that
 one is nested in, since parallel tests interleave, and without `-v` to the
 `--- FAIL` line above it and to that test's parents; the first such line is
 taken, a log and an assertion being written alike). An unrecognized format gets no line. Failures of one name in two test binaries,
-files or packages are two failures; a location that could be another
+files or packages are two failures, and so are a pytest test that fails and the
+error of its teardown, which pytest counts apart; a location that could be another
 test's is left out. A cargo run
 over two or more test binaries also gets `totals runs=N passed=P failed=F
 ignored=I (every test result line, omitted ones included)`, summed from every
@@ -781,7 +784,7 @@ or `PATH-` prefix, line a+k being the k-th. The path is metadata, the rest of
 each line source bytes. Each file's first and last match, its anchored matches
 and then its earliest, up to five, rank before any file's other matches, which
 fill only leftover budget; a file's first block counts its matches not shown
-as `more=N`. A line the search prints about itself (`grep: keys: Permission
+as `more=N`, those a `similar=N` line of another file stands for being shown. A line the search prints about itself (`grep: keys: Permission
 denied`, `rg: ...`, `find: ...`) says that matches may be missing: it ranks with the
 first and last lines, even among matches that are all diagnostics (a search for
 `error`), a few standing for many of one kind and within a quarter of the
@@ -795,7 +798,7 @@ files=N ext=E:n,...` (four extensions, then `+K`) before its first entry, and
 shows only its first and last entries; smaller directories stay whole. Where the
 budget cuts it, what the tool prints about itself (`find: ...: Permission
 denied`) and the last line (`tree`'s total) are still shown behind the cut, in a
-quarter of the budget at most. A listing that fits is not folded, whatever directories it names. Lines half of
+quarter of the budget, or in what the entries leave. A listing that fits is not folded, whatever directories it names. Lines half of
 which hold a colon (`rg` without `-n`) are matches, not a listing.
 
 **Installs.** The install profile (2 KiB) shows diagnostics, their context, the

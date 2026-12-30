@@ -39,6 +39,19 @@ fn anchored(
     String::from_utf8(output.into_owned()).unwrap()
 }
 
+/// The automatic view of a search in the smallest budget.
+fn search(dir: &std::path::Path, raw: &str) -> String {
+    let (output, _) = compress::automatic_decision(
+        raw.as_bytes(),
+        Some(dir.to_path_buf()),
+        Some(Profile::Search),
+        Some(1024),
+    )
+    .unwrap();
+    assert!(output.len() <= 1024, "{} bytes over budget", output.len());
+    String::from_utf8(output.into_owned()).unwrap()
+}
+
 /// The 12 hex characters a header shows.
 fn short_id(text: &str) -> &str {
     text.strip_prefix("[scopelet v5 ")
@@ -4223,4 +4236,168 @@ fn a_failure_list_that_repeats_a_name_is_read_once() {
     compress::failure_signature(&raw);
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+}
+
+/// An error the listing shows in its place takes nothing from the room of
+/// those it does not reach.
+#[test]
+fn errors_a_listing_shows_leave_room_for_the_ones_behind_the_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = |name: &str| format!("find: ./{name}{}: Permission denied\n", "x".repeat(60));
+    let mut raw = error("early") + &error("second");
+    for d in 0..60 {
+        raw.extend((0..30).map(|i| format!("./{}/{}.rs\n", letters(d), letters(d * 40 + i))));
+    }
+    raw.push_str(&error("late"));
+    raw.push_str("./last.rs\n");
+    let text = search(dir.path(), &raw);
+    assert!(text.contains(" files="), "{text}");
+    for name in ["early", "second", "late"] {
+        assert_eq!(text.matches(&error(name)).count(), 1, "{name}: {text}");
+    }
+    assert!(text.ends_with(" ./last.rs\n"), "{text}");
+}
+
+/// Files whose names differ by a number share a template: each still counts
+/// its own matches.
+#[test]
+fn similar_matches_of_several_files_are_counted_in_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: String = (1..=2)
+        .map(|f| {
+            let calls = (3..103).map(|i| format!("m{f}.rs:{i}:needle\n"));
+            let own = letters(f);
+            format!("m{f}.rs:1:alpha{own}\nm{f}.rs:2:beta{own}\n") + &calls.collect::<String>()
+        })
+        .collect();
+    let text = search(dir.path(), &raw);
+    assert!(text.contains(" similar=200 "), "{text}");
+    assert!(first_line(&text).contains("omitted=0 "), "{text}");
+    assert!(text.contains(" file=m2.rs\n"), "{text}");
+    assert!(!text.contains("more="), "{text}");
+
+    // Each file has 61 matches; one of `v2.ts` is shown by a line of `v1.ts`.
+    let raw: String = (1..=2)
+        .map(|f| {
+            let calls = (2..62).map(|i| format!("v{f}.ts:{i}:router.get{f}x{i}q()\n"));
+            format!("v{f}.ts:1:import router\n") + &calls.collect::<String>()
+        })
+        .collect();
+    let text = search(dir.path(), &raw);
+    assert!(text.contains("1 similar=2 last=62 v1.ts:1:"), "{text}");
+    for file in ["v1.ts", "v2.ts"] {
+        let more = text.split_once(&format!("file={file} more=")).unwrap().1;
+        let more: usize = more.lines().next().unwrap().parse().unwrap();
+        // Shown under their file, or with it on a line of their own.
+        let own = &file[..2];
+        let router = format!("router.get{}x", &own[1..]);
+        assert_eq!(more + text.matches(&router).count() + 1, 61, "{text}");
+    }
+}
+
+/// A colour on one line does not change how the others are read.
+#[test]
+fn a_stray_colour_does_not_hide_which_test_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise: String = (0..400)
+        .map(|i| format!("worker {} took {}\n", letters(i * 31), letters(i * 57)))
+        .collect();
+    let end = "=== short test summary info ===\nFAILED t.py::test_bad - assert 1\rx\n=== 1 failed, 3 passed in 0.10s ===\n";
+    for start in ["", "\x1b[0m"] {
+        let raw = format!("{start}{noise}{end}");
+        let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+        assert!(text.contains("failed=1: t.py::test_bad"), "{text}");
+    }
+}
+
+/// Saving and restoring the cursor prints nothing: its digits are not part of
+/// the exit code next to them.
+#[test]
+fn cursor_sequences_leave_no_digit_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = format!(
+        "\x1b7\x1b[31mERROR: exit code 1\x1b[0m\x1b8\n\x1b=ready\x1b>\n{}",
+        "building\n".repeat(500)
+    );
+    let text = compress(dir.path(), raw.as_bytes(), 2048);
+    assert!(text.contains(" ERROR: exit code 1\n"), "{text}");
+    assert!(text.contains(" ready\n"), "{text}");
+    assert_eq!(original(dir.path(), &text), raw.as_bytes());
+}
+
+/// A package's verdict ends its tests' reports: the panic of the next one is
+/// not where they failed.
+#[test]
+fn a_go_failure_is_not_located_in_another_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let passed = "ok  \texample.org/x\t0.01s\n".repeat(200);
+    let view = |own: &str| {
+        let raw = format!(
+            "{passed}--- FAIL: TestQuiet (0.00s)\n{own}FAIL\nFAIL\texample.org/a\t0.02s\npanic: startup\n\ngoroutine 1 [running]:\nexample.org/b.init.0()\n\t/work/b/setup.go:37 +0x2a\nFAIL\texample.org/b\t0.03s\nFAIL\n"
+        );
+        anchored(dir.path(), &raw, Some(Profile::Tests), &[])
+    };
+    let text = view("");
+    assert!(text.contains("failed=1: TestQuiet\n"), "{text}");
+    let text = view("    a_test.go:9: no\n");
+    assert!(
+        text.contains("failed=1: TestQuiet (a_test.go:9)\n"),
+        "{text}"
+    );
+}
+
+/// pytest counts a test that fails and whose teardown does too twice.
+#[test]
+fn a_failure_and_a_teardown_error_of_one_test_are_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = "=== short test summary info ===\nFAILED t.py::test_db - assert 1\nERROR t.py::test_db - teardown\n=== 1 failed, 1 error in 1.0s ===\n";
+    let raw = format!("{}{summary}", "collecting ...\n".repeat(300));
+    let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+    assert!(text.contains("failed=2: t.py::test_db"), "{text}");
+    // The same summary again is the same two.
+    let text = anchored(
+        dir.path(),
+        &format!("{raw}{summary}"),
+        Some(Profile::Tests),
+        &[],
+    );
+    assert!(text.contains("failed=2: t.py::test_db"), "{text}");
+}
+
+/// Ten lines are a group whose rare values are shown, two of them included.
+#[test]
+fn two_rare_values_among_ten_lines_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    for count in [10, 11, 12] {
+        let raw: String = (0..count)
+            .map(|i| {
+                let status = [404, 503].get(count - 1 - i).unwrap_or(&200);
+                format!("GET /items/{i} {status}\n")
+            })
+            .chain(std::iter::once("heartbeat\n".repeat(1000)))
+            .collect();
+        let text = compress(dir.path(), raw.as_bytes(), 2048);
+        for status in [" 404\n", " 503\n"] {
+            assert!(text.contains(status), "{count}: {text}");
+        }
+    }
+}
+
+/// The location of an error is not one of the locations of the warnings in the
+/// same file.
+#[test]
+fn the_location_of_an_error_stays_apart_from_those_of_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: String = (1..=300)
+        .map(|i| {
+            let line = match i {
+                155 => "error[E0308]: mismatched types",
+                _ => "warning: unused variable",
+            };
+            format!("{line}\n --> src/lib.rs:{i}:9\n")
+        })
+        .collect();
+    let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+    assert!(text.contains(" error[E0308]: mismatched types\n"), "{text}");
+    assert!(text.contains(" --> src/lib.rs:155:9\n"), "{text}");
 }

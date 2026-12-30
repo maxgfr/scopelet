@@ -653,6 +653,19 @@ pub fn automatic_decision<'a>(
     })
 }
 
+/// Whether a line of `bytes` starts with this marker. It is only recognized
+/// where it is written: a source file quoting `"[scopelet "` is not a view.
+fn marked(finder: &memchr::memmem::Finder<'_>, bytes: &[u8]) -> bool {
+    finder
+        .find_iter(bytes)
+        .any(|i| i == 0 || bytes[i - 1] == b'\n')
+}
+
+/// Whether this output is a host's preview of one it persisted.
+pub(crate) fn is_preview(bytes: &[u8]) -> bool {
+    marked(&PERSISTED_MARKER, bytes)
+}
+
 fn automatic_with<'a>(
     bytes: &'a [u8],
     shape: Shape,
@@ -679,17 +692,10 @@ fn automatic_with<'a>(
         return unchanged(Reason::TooManyLines);
     }
     // Existing Scopelet output and host previews are never compressed again.
-    // Their markers are only recognized where they are written, at the start
-    // of a line: a source file quoting `"[scopelet "` is not a view.
-    let marked = |finder: &memchr::memmem::Finder<'_>| {
-        finder
-            .find_iter(bytes)
-            .any(|i| i == 0 || bytes[i - 1] == b'\n')
-    };
-    if marked(&SCOPELET_MARKER) {
+    if marked(&SCOPELET_MARKER, bytes) {
         return unchanged(Reason::AlreadyCompressed);
     }
-    if marked(&PERSISTED_MARKER) {
+    if is_preview(bytes) {
         return unchanged(Reason::Persisted);
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -950,6 +956,9 @@ struct Unit<'a> {
     /// The result of a test binary that passed: it goes after whatever
     /// failed, and says enough for the passes around it to stay short.
     passed: bool,
+    /// The matches of a search this unit stands for in each file, when they
+    /// are of several.
+    matches: Vec<(String, usize)>,
 }
 
 /// The label in front of a unit. Labels are written when the unit is
@@ -1001,6 +1010,7 @@ impl<'a> Unit<'a> {
             weight: 0,
             anchored: false,
             passed: false,
+            matches: Vec::new(),
         }
     }
     /// A text unit; a line too large for the budget is cut on a character
@@ -1028,6 +1038,7 @@ impl<'a> Unit<'a> {
             weight: 0,
             anchored: false,
             passed: false,
+            matches: Vec::new(),
         };
         let cap = limit.min(TRUNCATED_PREFIX);
         let bytes = if unit.size > limit {
@@ -1194,6 +1205,7 @@ fn units<'a>(
             weight: 0,
             anchored: false,
             passed: false,
+            matches: Vec::new(),
         };
         anchoring.promote(&mut unit);
         units.push(unit);
@@ -1309,7 +1321,7 @@ fn odd_numbers(
                 .collect();
             places.live = places.values.iter().flatten().count();
         }
-        let most = ODD_VALUES.min(places.lines as usize / 4);
+        let most = (places.lines as usize / 4).clamp(STATE_VALUES, ODD_VALUES);
         for (values, number) in places.values.iter_mut().zip(&numbers) {
             let Some(seen) = values else { continue };
             let text = |line: u32, (start, end): (u32, u32)| {
@@ -1647,6 +1659,11 @@ fn text_units<'a>(
     // One reusable buffer: a template key is only copied when it is new, so a
     // scan over many same-shaped lines allocates once, not once per line.
     let mut key = String::new();
+    // The last line that is not trivial, when it is the first diagnostic of its
+    // template: the location below it is the one to open, and stays apart from
+    // those of a flood of warnings in the same file.
+    let mut headline: Option<usize> = None;
+    let mut headlines: HashSet<String> = HashSet::default();
     // A group of line `i` alone.
     let alone = |i: usize, zeros: bool| Group {
         first: i as u32,
@@ -1689,18 +1706,27 @@ fn text_units<'a>(
         // identical template, so a repetition skips building one. On a log of
         // repeated lines that is every line after the first.
         let origin = first[i] as usize;
+        let locates = headline.take().is_some_and(|h| i - h <= GLUE_REACH) && FRAME.is_match(view);
+        if strong.get(i) && origin == i {
+            clean::template_into(view, &mut key);
+            if !seen.strong.contains(key.as_str()) && headlines.insert(key.clone()) {
+                headline = Some(i);
+            }
+        }
         let slot = if collapsed.get(i) {
             // Shown nowhere: never the representative of other lines.
             groups.len() as u32
         } else if slot_of_first[origin] != NONE {
             slot_of_first[origin]
         } else if exact_only
+            || locates
             || results.get(i)
             || matches!(role(i), Diff::File | Diff::Change | Diff::Message)
         {
             // Headers, changes and commit messages are evidence: they never
             // fold by template, only with the very same text (a file every
-            // commit touches). Nor does any line of a text that fits.
+            // commit touches). Nor does any line of a text that fits, or the
+            // location of a first diagnostic.
             slot_of_first[i] = groups.len() as u32;
             groups.len() as u32
         } else if strong.get(i) || weak.get(i) {
@@ -1851,6 +1877,22 @@ fn text_units<'a>(
         .map(|(g, _)| g.count as usize)
         .sum();
     let mostly_folded = n >= FOLD_MAJORITY_MIN_LINES && folded * 10 >= n * FOLD_MAJORITY_TENTHS;
+    // The files of each group of similar matches: `x1.ts` and `x2.ts` share a
+    // template, and each has its own matches.
+    let mut matches: HashMap<u32, Vec<(String, usize)>> = HashMap::default();
+    if kind.search {
+        for i in (0..n).filter(|&i| folds[owner[i] as usize] && !groups[owner[i] as usize].exact) {
+            let Some((path, true)) = search_line(&views[i], |_| false) else {
+                continue;
+            };
+            let files = matches.entry(owner[i]).or_default();
+            // A search lists a file's matches together.
+            match files.last_mut().filter(|(last, _)| last == path) {
+                Some((_, count)) => *count += 1,
+                None => files.push((path.to_owned(), 1)),
+            }
+        }
+    }
     let base = record.start_line.unwrap_or(1);
     // Source lines are only needed to measure a line that is cut, and units
     // are emitted in increasing line order, so one forward cursor serves all.
@@ -1997,6 +2039,9 @@ fn text_units<'a>(
         };
         let mut unit = Unit::text(record, label, view, raw, priority, limit, bare);
         unit.rewritten = rewritten;
+        if kind.search && matches!(unit.label, Label::Similar { .. }) {
+            unit.matches = matches.remove(&(slot as u32)).unwrap_or_default();
+        }
         unit.anchored = odd;
         unit.passed = passed.get(i);
         unit.phrase = strong.get(i) && phrases.get(i) && !context.get(i);
@@ -2350,25 +2395,33 @@ fn listing_view(record: &Record, available: usize, bare: bool) -> Option<(String
             )
         };
         let last = (0..n).rev().find(|&i| !views[i].trim().is_empty());
-        let errors = (0..n).filter(|&i| !hidden.get(i) && SEARCH_ERROR.is_match(&views[i]));
-        let mut room = available / 4;
-        let mut closing: Vec<(usize, String)> = Vec::new();
-        for i in last.into_iter().chain(errors) {
-            let line = label(i);
-            if line.len() > room {
-                continue;
+        let errors: Vec<usize> = (0..n)
+            .filter(|&i| !hidden.get(i) && SEARCH_ERROR.is_match(&views[i]))
+            .collect();
+        // Those behind `cut` that fit `room`, in order.
+        let closing = |cut: usize, mut room: usize| {
+            let mut closing: Vec<(usize, String)> = Vec::new();
+            let others = errors.iter().copied().filter(|&i| Some(i) != last);
+            for i in last.into_iter().chain(others).filter(|&i| i >= cut) {
+                let line = label(i);
+                if line.len() <= room {
+                    room -= line.len();
+                    closing.push((i, line));
+                }
             }
-            if closing.first().is_none_or(|&(last, _)| last != i) {
-                room -= line.len();
-                closing.push((i, line));
-            }
-        }
-        closing.sort_unstable_by_key(|&(i, _)| i);
-        let reserved: usize = closing.iter().map(|(_, line)| line.len()).sum();
+            closing.sort_unstable_by_key(|&(i, _)| i);
+            closing
+        };
+        // An error the listing itself reaches takes none of that room.
+        let quarter = available / 4;
+        let reserved: usize = closing(fits(available - quarter).2, quarter)
+            .iter()
+            .map(|(_, line)| line.len())
+            .sum();
         let cut;
         (body, shown, cut) = fits(available - reserved);
-        for (_, line) in closing.iter().filter(|&&(i, _)| i >= cut) {
-            body.push_str(line);
+        for (_, line) in closing(cut, available - body.len()) {
+            body.push_str(&line);
             shown += 1;
         }
     }
@@ -2980,7 +3033,12 @@ fn render(
     let mut shown: HashMap<&str, usize> = HashMap::default();
     if totals.is_some() {
         for unit in selected.iter().map(|&k| &units[k]) {
-            if let Some((path, true)) = unit.line.as_deref().and_then(|l| search_line(l, |_| false))
+            if !unit.matches.is_empty() {
+                for (path, n) in &unit.matches {
+                    *shown.entry(path).or_default() += n;
+                }
+            } else if let Some((path, true)) =
+                unit.line.as_deref().and_then(|l| search_line(l, |_| false))
             {
                 *shown.entry(path).or_default() += match unit.label {
                     Label::Run { n, .. } | Label::Repeat { n, .. } | Label::Similar { n, .. } => n,
@@ -3153,7 +3211,7 @@ static CARGO_RUNNING: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^running [0-9]+ tests?$").unwrap());
 static PYTEST_SUMMARY: LazyLock<regex::Regex> = LazyLock::new(|| {
     // A parameter may hold spaces: `test_x[foo bar]`.
-    regex::Regex::new(r"^(?:FAILED|ERROR) (\S+?::[^\s\[]+\[.*?\]|\S+)(?: - .*)?$").unwrap()
+    regex::Regex::new(r"^(FAILED|ERROR) (\S+?::[^\s\[]+\[.*?\]|\S+)(?: - .*)?$").unwrap()
 });
 /// pytest's last line, `== 1 failed, 4 passed in 0.31s ==`, bare with `-q`.
 static PYTEST_TOTALS: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -3277,10 +3335,12 @@ fn failures(text: &str) -> Report {
 
 /// The lines of a runner's output, without the colours it was told to print:
 /// `FAILED` or `ok` between two of them is what the line says all the same.
+/// Nothing else changes: a colour on one line does not decide how the others
+/// are read.
 fn plain_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let coloured = memchr::memchr(0x1b, text.as_bytes()).is_some();
     text.lines().map(move |line| match coloured {
-        true => clean::line_view(line),
+        true => Cow::Owned(clean::without_escapes(line)),
         false => Cow::Borrowed(line),
     })
 }
@@ -3494,7 +3554,7 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
         (last, through)
     };
     let located: std::cell::LazyCell<Located<'_>, _> = std::cell::LazyCell::new(read_sections);
-    let failure = |id: &str| {
+    let failure = |(kind, id): (&str, &str)| {
         // A parameter is part of the test's name, whatever it holds.
         let named = id.find('[').unwrap_or(id.len());
         let test = id[..named].rfind("::").map_or(id, |i| &id[i + 2..]);
@@ -3519,9 +3579,11 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
         .and_then(|k| located.0[k])
         .map(|(file, line)| format!("{file}:{line}"));
         let name = id.to_owned();
-        ("pytest".to_owned(), Failure { name, location })
+        // A test that fails and whose teardown does too is counted twice, as
+        // `1 failed, 1 error`.
+        (format!("pytest {kind}"), Failure { name, location })
     };
-    let mut close = |ids: Vec<&str>, failed: Option<usize>, run: std::ops::Range<usize>| {
+    let mut close = |ids: Vec<(&str, &str)>, failed: Option<usize>, run: std::ops::Range<usize>| {
         if failed == Some(0) {
             return report.close(Named::new(), failed, run);
         }
@@ -3529,13 +3591,13 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
     };
     let mut start = None;
     let mut summary = false;
-    let mut ids: Vec<&str> = Vec::new();
+    let mut ids: Vec<(&str, &str)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         if let Some(entry) = PYTEST_SUMMARY.captures(line) {
-            let id = entry.get(1).unwrap().as_str();
+            let id = entry.get(2).unwrap().as_str();
             let named = &id[..id.find('[').unwrap_or(id.len())];
             if summary || named.contains("::") || named.ends_with(".py") {
-                ids.push(id);
+                ids.push((entry.get(1).unwrap().as_str(), id));
             }
         } else if line.starts_with('=') && line.contains(" test session starts ") {
             start = Some(i);
@@ -3798,7 +3860,8 @@ fn go_failures(lines: &[&str], report: &mut Report) {
         let mut below = vec![Below::End; lines.len()];
         for i in (0..lines.len().saturating_sub(1)).rev() {
             let next = lines[i + 1];
-            below[i] = if next.starts_with("=== ") {
+            // Nor past the verdict of a package: the next one's lines follow.
+            below[i] = if next.starts_with("=== ") || GO_PACKAGE.is_match(next) {
                 Below::End
             } else if next.trim_start().starts_with("--- ") {
                 result(i + 1).map_or(Below::End, |_| Below::Result(i + 1))
