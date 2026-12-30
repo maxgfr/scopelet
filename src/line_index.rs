@@ -7,6 +7,7 @@
 //! same pass that finds the lines without an index, plus a file to read,
 //! parse and checksum. The lines are now found directly, and cleanup removes
 //! the indexes left in existing caches.
+use crate::store::unless_gone;
 use std::{fs, path::Path, time::Duration, time::SystemTime};
 
 const DIRECTORY: &str = "line-index-v1";
@@ -68,14 +69,14 @@ pub(crate) fn clean(root: &Path, now: SystemTime, age: Duration) -> anyhow::Resu
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !entry.file_type()?.is_file() {
+        let Some(metadata) = unless_gone(entry.metadata())?.filter(|m| m.is_file()) else {
             continue;
-        }
+        };
         if is_index(name, &entry.path()) {
-            let size = entry.metadata()?.len();
-            fs::remove_file(entry.path())?;
-            items += 1;
-            bytes += size;
+            if unless_gone(fs::remove_file(entry.path()))?.is_some() {
+                items += 1;
+                bytes += metadata.len();
+            }
         } else if let Some(reaped) = crate::store::reap_temporary(&entry, name, now, age)? {
             items += 1;
             bytes += reaped;

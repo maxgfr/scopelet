@@ -192,6 +192,17 @@ fn is_item(path: &Path, name: &str, head: Option<&[u8]>) -> bool {
     read().unwrap_or(false)
 }
 
+/// None for a file that is gone: other processes rename their temporaries into
+/// place and clean up too, between the moment a folder is listed and the one a
+/// file of it is looked at.
+pub(crate) fn unless_gone<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Discard an aged leftover from a write that was killed before it persisted;
 /// the bytes it held when it was removed.
 pub(crate) fn reap_temporary(
@@ -201,15 +212,16 @@ pub(crate) fn reap_temporary(
     age: Duration,
 ) -> Result<Option<u64>> {
     let suffix = name.strip_prefix(TEMP_PREFIX).unwrap_or("");
-    let metadata = item.metadata()?;
+    let Some(metadata) = unless_gone(item.metadata())? else {
+        return Ok(None);
+    };
     if suffix.len() != 12
         || !suffix.bytes().all(|c| c.is_ascii_alphanumeric())
         || now.duration_since(metadata.modified()?).unwrap_or_default() < age
     {
         return Ok(None);
     }
-    fs::remove_file(item.path())?;
-    Ok(Some(metadata.len()))
+    Ok(unless_gone(fs::remove_file(item.path()))?.map(|()| metadata.len()))
 }
 
 pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -996,7 +1008,9 @@ impl Store {
                 }
                 _ => {}
             }
-            fs::remove_file(path)?;
+            if unless_gone(fs::remove_file(path))?.is_none() {
+                return Ok(Removal::Gone);
+            }
             report.removed_items += 1;
             report.removed_bytes += bytes;
             Ok(Removal::Gone)
@@ -1008,11 +1022,13 @@ impl Store {
             let mut items = Vec::new();
             for item in fs::read_dir(self.root.join(folder))? {
                 let item = item?;
-                if !item.file_type()?.is_file() {
+                if !unless_gone(item.file_type())?.is_some_and(|t| t.is_file()) {
                     continue;
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
-                let metadata = item.metadata()?;
+                let Some(metadata) = unless_gone(item.metadata())? else {
+                    continue;
+                };
                 if !content_hash_name(&name) {
                     // Foreign files are never cache items: leave them where they are.
                     report.reaped(reap_temporary(&item, &name, now, age)?);
@@ -1107,7 +1123,7 @@ impl Store {
         // left by a killed write is reaped here, everything else stays.
         for item in fs::read_dir(&self.root)? {
             let item = item?;
-            if item.file_type()?.is_file() {
+            if unless_gone(item.file_type())?.is_some_and(|t| t.is_file()) {
                 let name = item.file_name().to_string_lossy().into_owned();
                 report.reaped(reap_temporary(&item, &name, now, age)?);
             }
@@ -1120,11 +1136,12 @@ impl Store {
             let item = item?;
             let name = item.file_name();
             if name.to_str().is_some_and(run_name)
-                && item.file_type()?.is_file()
-                && aged(item.metadata()?.modified()?)
+                && let Some(metadata) = unless_gone(item.metadata())?
+                && metadata.is_file()
+                && aged(metadata.modified()?)
                 && read_run(&item.path()).is_some_and(|run| run.artifact.starts_with("artifact:"))
             {
-                fs::remove_file(item.path())?;
+                unless_gone(fs::remove_file(item.path()))?;
             }
         }
         // The offset indexes earlier versions cached are no longer read.

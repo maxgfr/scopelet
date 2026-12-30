@@ -328,3 +328,39 @@ fn an_old_view_that_cannot_be_read_keeps_its_original() {
         assert!(!item(&view).exists() && !item(&named).exists());
     }
 }
+
+/// Other processes write while a cleanup lists: their temporaries are renamed
+/// into place, or their items removed, before it looks at them.
+#[test]
+fn a_cleanup_beside_other_processes_does_not_fail() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let home = Home::new();
+    let cache = home.path("cache");
+    for i in 0..300 {
+        fs::write(cache.join(format!("blobs/{i:064x}")), b"not ours").unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for folder in ["blobs", "artifacts", ".", "line-index-v1", "last-runs"] {
+            let (folder, stop) = (cache.join(folder), &stop);
+            fs::create_dir_all(&folder).unwrap();
+            scope.spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    let temporary = folder.join(format!(".scopelet-write-{i:012}"));
+                    fs::write(&temporary, b"x").unwrap();
+                    let _ = fs::rename(&temporary, folder.join("0123456789abcdef"));
+                    let _ = fs::remove_file(folder.join("0123456789abcdef"));
+                }
+            });
+        }
+        let store = Store::open(Some(cache.clone())).unwrap();
+        let failed: Vec<String> = (0..300)
+            .filter_map(|_| store.clean_with(30, None).err())
+            .map(|error| format!("{error:#}"))
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
+    });
+}
