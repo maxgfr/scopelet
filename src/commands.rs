@@ -354,9 +354,11 @@ fn ruff_watches(args: &[String]) -> bool {
 }
 
 /// `go test -fuzz` runs until it is interrupted, unless `-fuzztime` ends it.
+/// What follows `--` or `-args` is for the test itself.
 fn go_fuzzes(args: &[String]) -> bool {
+    let ends = |a: &&String| matches!(a.as_str(), "--" | "-args" | "--args");
     let has = |option: &str| {
-        args.iter().any(|a| {
+        args.iter().take_while(|a| !ends(a)).any(|a| {
             let name = a.strip_prefix("--").or_else(|| a.strip_prefix('-'));
             let name = name.map(|n| n.strip_prefix("test.").unwrap_or(n));
             name.is_some_and(|n| n.split('=').next() == Some(option))

@@ -61,6 +61,7 @@ fn safe_families_are_recognized_with_their_profile() {
         ("mvn -DskipITs verify", Profile::Tests),
         ("go test -fuzz=FuzzParse -fuzztime=10s ./p", Profile::Tests),
         ("go test -run FuzzParse ./p", Profile::Tests),
+        ("go test ./p -args -fuzz=x", Profile::Tests),
         ("ruff check -vo watch.txt", Profile::Tests),
         ("npx playwright test --trace on", Profile::Tests),
         ("npx playwright test --reporter=line", Profile::Tests),
@@ -185,6 +186,7 @@ fn writing_waiting_or_unknown_commands_are_not_recognized() {
         "go test -fuzz=FuzzParse",
         "go test -fuzz FuzzParse ./p",
         "go test -test.fuzz=FuzzParse",
+        "go test -fuzz=FuzzParse ./p -args -fuzztime=2s",
         // A debugger is waited for.
         "./gradlew test --debug-jvm",
         "mvn test -Dmaven.surefire.debug",
