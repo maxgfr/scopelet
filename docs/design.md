@@ -91,14 +91,14 @@ then is its last; the next pass goes on from there. What is
 old by its date goes first, since nothing has to be read to be certain of it.
 Which originals an artifact names never changes, so each is read once and what
 it names is kept in `<cache>/clean-index`, with the files found to be no item.
+That file ends with a hash of its content: one that is damaged, or that an
+earlier version wrote without it, starts over, since an original is removed on
+its word.
 Until every artifact in use was read, no original goes; for the size, an
 artifact goes without being read. A pass reads one artifact and removes one item
 at least, however slow the disk, so the cache comes down to its limit over the
 passes. It leaves a cache it sees for the first time alone for a day, and one
 with a folder that is a symbolic link altogether, and writes what it
-That file ends with a hash of its content: one that is damaged, or that an
-earlier version wrote without it, starts over, since an original is removed on
-its word.
 removed in `<cache>/last-clean`, whose date is the last pass;
 `SCOPELET_AUTO_CLEAN=0` turns it off. Every cleanup retains blobs referenced by surviving artifacts, and
 paging an artifact does not store it again. It reports the items and bytes it
@@ -545,13 +545,16 @@ only by its time folds while counters and identifiers in an error stay
 visible. A record whose text fits the budget with one indent byte per line and
 a few labels folds identical lines only: the numbers that tell similar lines
 apart are often the evidence, and showing them costs no more than the budget
-already allows. In a text that does not fit, a number that takes at most eight
+already allows. An explicit compact query does the same when all its texts fit
+together. In a text that does not fit, a number that takes at most eight
 values over ten or more lines of one template is a state, not a counter (a
-status, an exit code, a ready flag): lines where it has a value that at most a
+status, an exit code, a ready flag). Lines where it has a value that at most a
 tenth of them have leave the group, and so do all those without the usual value
 when at least half of the lines have that one or the number takes three values
 at most (eighty-six `status 1` among six hundred lines are not what `status 0`
-speaks for): one group per value and at most eight per
+speaks for). More than three values, and than a quarter of the lines, are a
+state only around one that at least half of the lines have. There is one group
+per value and at most eight per
 template, which rank right after a failure's detail, the rarest first and a
 quarter of the budget at most, so nine hundred `200` never stand for the one
 `500` and no number of them hides why a test failed. Times, measurements and counters inside a name do not
@@ -628,7 +631,8 @@ A stack frame or location that is not folded ranks with the diagnostic it
 locates, among the first diagnostics, when the nearest nontrivial line above
 it, within three lines, is the first diagnostic of its template: rustc's `--> file:line:col` under its `error[...]` line, a trace's
 first frame under its exception. Such a line never folds with other locations by
-template, those of the warnings in the same file included. Ranked with context, the error's location
+template, those of the warnings in the same file included, nor into the same
+location named earlier by a warning: it is shown where the error is. Ranked with context, the error's location
 was lost among the locations of a flood of warnings, each with its own
 `-->`: a build of 2,000 warnings and one error kept the error and dropped
 where it was. The rule does not chain, so a Java or Python trace lifts one
@@ -658,7 +662,8 @@ minified or map file (`*.min.js`, `*.min.css`, `*.map`) becomes one line,
 `a-b file=PATH changed=+A/-D omitted`; its lines lose change protection and
 count as omitted. When several commits of a `git log -p` change it, one line
 counts them all: `a repeat=n last=b file=PATH changed=+A/-D omitted`, with the
-sums of their changes. A hunk holds the lines its `@@` header announces: what follows
+sums of their changes. One whose hunks mark no line as added or removed
+(`--word-diff`) is shown as it is: there is no count to give. A hunk holds the lines its `@@` header announces: what follows
 them, whatever its indentation, was printed by another command and is neither
 part of the diff nor hidden with a lockfile's. One that holds fewer (a diff cut
 by `head`, then another command's output) ends before a line that reports a
@@ -766,7 +771,8 @@ names none: a passing test's output comes in the same shapes (`cargo test --
 --show-output` prints a `---- name stdout ----` block for each, a log line reads
 `ERROR app.db - ...`, jest titles a deprecation `●`). Totals come in a test's
 output as well, when it runs another suite or checks a parser of such lines, and
-from the command after. So when they count no failure below what only a failed
+from the command after. A run without a header has them too (`pytest -q`),
+and unittest's `Ran N tests` then `OK` counts none. So when they count no failure below what only a failed
 run prints (a `FAILED` test or a block under `failures:`, pytest's summary, a
 file jest marks `FAIL`, vitest's `Failed` rule, Go's `FAIL`), the failure is
 trusted and the totals are taken for another run's; so is a cargo result that
@@ -778,13 +784,16 @@ test ID where its heading was cut off), a file jest marks `FAIL`, vitest's
 deepest `file.py:N:` of their section), jest and vitest (`●` or `FAIL file >
 name` titles and their first frame outside `node_modules`) and go test (`---
 FAIL:`, or a test that panicked, with its log line or the deepest frame
-outside the Go toolchain; under `-v` a log line belongs to the test named by
+outside the Go toolchain, whose directory is read from the panic's own frames,
+so that the standard library is part of it wherever it is installed; a test that
+then prints `--- PASS` did not panic, a program it ran did; under `-v` a log line belongs to the test named by
 the `=== RUN`, `=== CONT` or `=== NAME` line above it and to the tests that
 one is nested in, since parallel tests interleave, and without `-v` to the
 `--- FAIL` line above it and to that test's parents; the first such line is
 taken, a log and an assertion being written alike). An unrecognized format gets no line. Failures of one name in two test binaries,
 files or packages are two failures, and so are a pytest test that fails and the
-error of its teardown, which pytest counts apart; a location that could be another
+error of its teardown, which pytest counts apart, each located in its own
+section; a location that could be another
 test's is left out. A cargo run
 over two or more test binaries also gets `totals runs=N passed=P failed=F
 ignored=I (every test result line, omitted ones included)`, summed from every
@@ -804,8 +813,8 @@ lines of one file in `path:N:text` / `path-N-text` form (`grep -n`, `rg -n`,
 with context) are shown as `a-b file=PATH` then each line without its `PATH:`
 or `PATH-` prefix, line a+k being the k-th. The path is metadata, the rest of
 each line source bytes. Each file's first and last match, its anchored matches
-and then its earliest, up to five, rank before any file's other matches, which
-fill only leftover budget; a file's first block counts its matches not shown
+and then its earliest, up to five, rank before any file's other matches,
+whatever words these hold, which fill only leftover budget; a file's first block counts its matches not shown
 as `more=N`, those a `similar=N` line of another file stands for being shown. A line the search prints about itself (`grep: keys: Permission
 denied`, `rg: ...`, `find: ...`) says that matches may be missing: it ranks with the
 first and last lines, even among matches that are all diagnostics (a search for
@@ -829,7 +838,8 @@ first and last lines and any closing summary (`added N packages`,
 in`...), never ordinary progress.
 
 **Tables.** Uniform JSON objects first get a complete table; if it cannot fit,
-whole rows are selected by the ranking above. Columns require identical keys
+whole rows are selected by the ranking above, warnings below errors, each tier
+filled from both ends. Columns require identical keys
 across every row, including missing/null distinctions: no missing field
 becomes null and decimals stay exact. Columns identical in every record are
 named once under `constant`. A table whose cells and constants are all

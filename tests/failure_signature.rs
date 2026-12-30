@@ -80,6 +80,24 @@ fn a_passing_run_that_prints_errors_has_no_signature() {
     }
 }
 
+/// Nor has one whose runner prints no line where it starts. A command that
+/// failed all the same is read whole.
+#[test]
+fn a_quiet_passing_run_that_prints_errors_has_no_signature() {
+    let pytest = "error: invalid input\n.\n1 passed in 0.03s\n";
+    let unittest = "error: invalid input\n..s\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK (skipped=1)\n";
+    for output in [pytest, unittest] {
+        assert_eq!(failure_signature(output), None, "{output}");
+        let failed = scopelet::compress::failed_command_signature(output);
+        assert_eq!(failed.unwrap().1, "error: invalid input");
+        let after = format!("{output}error: could not compile `a`\n");
+        let (_, label) = failure_signature(&after).unwrap();
+        assert_eq!(label, "error: could not compile `a`");
+    }
+    let failed = unittest.replace("OK (skipped=1)", "FAILED (errors=1)");
+    assert!(failure_signature(&failed).is_some());
+}
+
 /// Timings, counters, addresses and colors do not make a new failure; a
 /// different failing test or message does.
 #[test]

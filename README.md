@@ -231,8 +231,8 @@ it, so the second column says what survived.
 | 1000 progress lines, then two diagnostics | Both diagnostics word for word; the progress as one line marked `similar=1000` | 136,063 | 304 | **99.8%** |
 | The same log with CRLF endings | The same view; the original `\r\n` bytes stay intact on disk | 137,031 | 266 | **99.8%** |
 | A receipt buried in the middle of a log | The receipt line at line 501, amount and currency exact | 136,193 | 428 | **99.7%** |
-| A 1000-row JSON array | A table of CSV rows: the first ones, the one whose status is `failed`, and the last; the two columns identical in every row named once, the 21-digit integer exact, every other row counted | 171,834 | 3,209 | **98.1%** |
-| A 1000-row JSONL stream | The same table; `indices=` names each row's position in the stream | 171,832 | 3,694 | **97.9%** |
+| A 1000-row JSON array | A table of CSV rows: the first and the last ones, and the one whose status is `failed`; the two columns identical in every row named once, the 21-digit integer exact, every other row counted | 171,834 | 3,130 | **98.2%** |
+| A 1000-row JSONL stream | The same table; `indices=` names each row's position in the stream | 171,832 | 3,715 | **97.8%** |
 | One 12 KB line with no newline | Its first 1.1 KB behind a `text_truncated bytes=12000` marker | 12,000 | 1,094 | **90.9%** |
 | A 32-byte command output | The 32 bytes exactly as printed | 32 | 32 | untouched |
 

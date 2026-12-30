@@ -868,12 +868,22 @@ pub fn repeat_recorded(
 /// The compact view of an explicit query's result, stored whole as its
 /// artifact.
 pub fn compact(data: &Dataset, store: &Store, budget: usize) -> Result<String> {
+    // Room for each text's lines behind their labels: one that fits is shown as
+    // it is, but for its identical lines.
+    let whole = data.records.iter().fold(0usize, |size, r| {
+        let labels = 2 * clean::line_count(&r.text) + r.source.len() + 64;
+        size.saturating_add(r.text.len() + labels)
+    });
+    let kind = Kind {
+        similar_on_overflow: whole <= budget,
+        ..Kind::default()
+    };
     let (mut text, _) = view(
         data,
         budget,
         None,
         MAX_LINES,
-        Kind::default(),
+        kind,
         &mut Anchoring::new(&[]),
     )?;
     let id = store.put_json(data)?;
@@ -956,6 +966,8 @@ struct Unit<'a> {
     /// The result of a test binary that passed: it goes after whatever
     /// failed, and says enough for the passes around it to stay short.
     passed: bool,
+    /// Among the first matches of a file, which go before any file's others.
+    listed: bool,
     /// The matches of a search this unit stands for in each file, when they
     /// are of several.
     matches: Vec<(String, usize)>,
@@ -992,7 +1004,7 @@ impl<'a> Unit<'a> {
     fn late(&self) -> bool {
         match self.priority {
             2 | 3 => self.phrase,
-            1 => !(self.anchored || self.passed),
+            1 => !(self.anchored || self.passed || self.listed),
             _ => false,
         }
     }
@@ -1010,6 +1022,7 @@ impl<'a> Unit<'a> {
             weight: 0,
             anchored: false,
             passed: false,
+            listed: false,
             matches: Vec::new(),
         }
     }
@@ -1038,6 +1051,7 @@ impl<'a> Unit<'a> {
             weight: 0,
             anchored: false,
             passed: false,
+            listed: false,
             matches: Vec::new(),
         };
         let cap = limit.min(TRUNCATED_PREFIX);
@@ -1176,6 +1190,7 @@ fn units<'a>(
     let mut units = Vec::new();
     let mut distinct = BTreeSet::new();
     let mut seen = Seen::default();
+    let mut key = String::new();
     // JSON records that rank up by a phrase only, by unit.
     let mut phrases: Vec<(usize, Lead<'_>)> = Vec::new();
     for (ordinal, record) in data.records.iter().enumerate() {
@@ -1190,8 +1205,17 @@ fn units<'a>(
         } else {
             if let Some(line) = signal_value(value, &|s| diagnostic(&STRONG, s)) {
                 phrases.push((units.len(), Lead::of(line, phrase(line).unwrap_or(line))));
+                0
+            } else if let Some(line) = signal_value(value, &|s| diagnostic(&WEAK, s)) {
+                // As in a text: the first of its template, then the others.
+                if first_of_template(&mut seen.weak, line, &mut key) {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
             }
-            0
         };
         let mut unit = Unit {
             record,
@@ -1205,6 +1229,7 @@ fn units<'a>(
             weight: 0,
             anchored: false,
             passed: false,
+            listed: false,
             matches: Vec::new(),
         };
         anchoring.promote(&mut unit);
@@ -1321,7 +1346,6 @@ fn odd_numbers(
                 .collect();
             places.live = places.values.iter().flatten().count();
         }
-        let most = (places.lines as usize / 4).clamp(STATE_VALUES, ODD_VALUES);
         for (values, number) in places.values.iter_mut().zip(&numbers) {
             let Some(seen) = values else { continue };
             let text = |line: u32, (start, end): (u32, u32)| {
@@ -1333,7 +1357,9 @@ fn odd_numbers(
             });
             match known {
                 Some((_, Some(at))) => seen[at].2 += copies[i],
-                Some((range, None)) if seen.len() < most => seen.push((i as u32, range, copies[i])),
+                Some((range, None)) if seen.len() < ODD_VALUES => {
+                    seen.push((i as u32, range, copies[i]))
+                }
                 _ => {
                     *values = None;
                     places.live -= 1;
@@ -1353,7 +1379,14 @@ fn odd_numbers(
                 let values = values?;
                 // The usual value, the first of them on a tie.
                 let usual = (0..values.len()).rev().max_by_key(|&v| values[v].2)?;
-                let state = values.len() <= STATE_VALUES || values[usual].2 * 2 >= places.lines;
+                let common = values[usual].2 * 2 >= places.lines;
+                // Few lines tell four values of a state from a counter by the
+                // one that most of them have.
+                let few = (places.lines as usize / 4).max(STATE_VALUES);
+                if values.len() > few && !common {
+                    return None;
+                }
+                let state = values.len() <= STATE_VALUES || common;
                 let values: Vec<_> = values
                     .into_iter()
                     .enumerate()
@@ -1557,6 +1590,12 @@ fn text_units<'a>(
             unread.set(i);
         }
     }
+    // What a capture left out is said wherever it is.
+    if memchr::memmem::find(record.text.as_bytes(), b" left out here: ").is_some() {
+        for i in (0..n).filter(|&i| crate::process::Gap::is_mark(&views[i])) {
+            unread.set(i);
+        }
+    }
     for (i, &origin) in first.iter().enumerate() {
         for flags in [
             &mut strong,
@@ -1664,6 +1703,9 @@ fn text_units<'a>(
     // those of a flood of warnings in the same file.
     let mut headline: Option<usize> = None;
     let mut headlines: HashSet<String> = HashSet::default();
+    // The group of each such location, by the first line of its text: one that
+    // a warning named before is not shown there instead.
+    let mut located: HashMap<u32, u32> = HashMap::default();
     // A group of line `i` alone.
     let alone = |i: usize, zeros: bool| Group {
         first: i as u32,
@@ -1716,17 +1758,23 @@ fn text_units<'a>(
         let slot = if collapsed.get(i) {
             // Shown nowhere: never the representative of other lines.
             groups.len() as u32
+        } else if locates {
+            // Nor does the location of a first diagnostic fold by template.
+            let next = groups.len() as u32;
+            let slot = *located.entry(origin as u32).or_insert(next);
+            if slot_of_first[origin] == NONE {
+                slot_of_first[origin] = slot;
+            }
+            slot
         } else if slot_of_first[origin] != NONE {
             slot_of_first[origin]
         } else if exact_only
-            || locates
             || results.get(i)
             || matches!(role(i), Diff::File | Diff::Change | Diff::Message)
         {
             // Headers, changes and commit messages are evidence: they never
             // fold by template, only with the very same text (a file every
-            // commit touches). Nor does any line of a text that fits, or the
-            // location of a first diagnostic.
+            // commit touches). Nor does any line of a text that fits.
             slot_of_first[i] = groups.len() as u32;
             groups.len() as u32
         } else if strong.get(i) || weak.get(i) {
@@ -2071,8 +2119,13 @@ fn text_units<'a>(
         } else if collapsed.get(i) || (kind.install && unit.priority == 0) {
             unit.priority = CAPPED;
         } else if priority != TRIVIAL {
-            if count == 1 && first_matches.get(i) && !later.get(i) {
+            if count == 1 && later.get(i) && !unread.get(i) {
+                // What a match says does not take the room of the first ones
+                // of other files: a search for `error` finds nothing else.
+                unit.priority = u8::from(unit.priority >= 2);
+            } else if count == 1 && first_matches.get(i) {
                 unit.priority = unit.priority.max(1);
+                unit.listed = true;
             }
             anchoring.promote(&mut unit);
         }
@@ -2396,7 +2449,10 @@ fn listing_view(record: &Record, available: usize, bare: bool) -> Option<(String
         };
         let last = (0..n).rev().find(|&i| !views[i].trim().is_empty());
         let errors: Vec<usize> = (0..n)
-            .filter(|&i| !hidden.get(i) && SEARCH_ERROR.is_match(&views[i]))
+            .filter(|&i| {
+                !hidden.get(i)
+                    && (SEARCH_ERROR.is_match(&views[i]) || crate::process::Gap::is_mark(&views[i]))
+            })
             .collect();
         // Those behind `cut` that fit `room`, in order.
         let closing = |cut: usize, mut room: usize| {
@@ -2748,7 +2804,7 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
         } else if state == State::Hunk
             && (view.is_empty()
                 || view.starts_with('\\')
-                || (view.starts_with(' ') && left != (0, 0)))
+                || (view.starts_with(' ') && left.0 > 0 && left.1 > 0))
         {
             // A blank line may also separate a finished hunk from the next
             // commit; an indented one after it is another program's output.
@@ -2780,7 +2836,9 @@ fn diff_roles(views: &[Cow<'_, str>]) -> Option<Vec<Diff>> {
 fn end_cut_hunk(views: &[Cow<'_, str>], roles: &mut [Diff], hunk: usize, generated: bool) {
     let reports = |i: usize| {
         let said = views[i].trim_start();
-        FAILURE_REPORT.is_match(said) || said.contains("' panicked at ")
+        FAILURE_REPORT.is_match(said)
+            || said.starts_with(['×', '✕', '✗', '✖'])
+            || said.contains("' panicked at ")
     };
     let end = (hunk + 1..roles.len())
         .find(|&i| reports(i))
@@ -2893,6 +2951,13 @@ fn diff_sections(views: &[Cow<'_, str>], roles: &[Diff]) -> Vec<DiffSection> {
         && last.end == usize::MAX
     {
         last.end = views.len();
+    }
+    // A hunk without a line added or removed is in a form that marks its
+    // changes otherwise (`--word-diff`): there is no count to give.
+    for section in &mut sections {
+        let mut roles = roles[section.header..section.end].iter();
+        section.generated &=
+            section.added + section.removed > 0 || !roles.any(|&role| role == Diff::Hunk);
     }
     sections
 }
@@ -3129,17 +3194,19 @@ fn render(
 fn select(units: &[Unit<'_>], available: usize) -> Vec<usize> {
     let mut selected = vec![false; units.len()];
     let mut used = 0;
-    for (priority, late) in [4, 3, 2, 1, 0]
-        .into_iter()
-        .flat_map(|p| [(p, false), (p, true)])
-    {
-        for (i, unit) in units.iter().enumerate() {
-            if unit.priority == priority
-                && unit.late() == late
-                && unit.size <= available.saturating_sub(used)
-            {
+    // Units by tier, then from the head and the tail in turn, as for a text:
+    // what a log ends with is not lost behind what it repeats.
+    let mut tiers: [Vec<usize>; 10] = Default::default();
+    for (i, unit) in units.iter().enumerate() {
+        if unit.priority <= 4 {
+            tiers[2 * (4 - unit.priority as usize) + usize::from(unit.late())].push(i);
+        }
+    }
+    for tier in tiers {
+        for i in inward(tier.len()).map(|k| tier[k]) {
+            if units[i].size <= available.saturating_sub(used) {
                 selected[i] = true;
-                used += unit.size;
+                used += units[i].size;
             }
         }
     }
@@ -3220,6 +3287,8 @@ static PYTEST_TOTALS: LazyLock<regex::Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static UNITTEST_RAN: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^Ran [0-9]+ tests? in [0-9.]+s$").unwrap());
 static PYTEST_SECTION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^_{3,} (.+?) _{3,}$").unwrap());
 static PYTEST_LOCATION: LazyLock<regex::Regex> =
@@ -3255,6 +3324,12 @@ static GO_MARKER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^=== (RUN|PAUSE|CONT|NAME)\s+(\S+)$").unwrap());
 static GO_LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^\s+(\S+\.go):(\d+)(?::| \+0x|\s*$)").unwrap());
+
+/// The source directory of the Go toolchain, by a frame any panic has.
+static GO_TOOLCHAIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\s+(\S+/src/)(?:runtime/(?:panic|proc|signal_unix)|testing/testing)\.go:")
+        .unwrap()
+});
 
 /// A recognized failure: its name and, when the output gives one, the
 /// `file:line` to open first.
@@ -3327,6 +3402,7 @@ fn failures(text: &str) -> Report {
     let mut report = Report::default();
     cargo_failures(&lines, &mut report);
     pytest_failures(&lines, &mut report);
+    unittest_passes(&lines, &mut report);
     jest_failures(&lines, &mut report);
     vitest_failures(&lines, &mut report);
     go_failures(&lines, &mut report);
@@ -3335,13 +3411,27 @@ fn failures(text: &str) -> Report {
 
 /// The lines of a runner's output, without the colours it was told to print:
 /// `FAILED` or `ok` between two of them is what the line says all the same.
-/// Nothing else changes: a colour on one line does not decide how the others
-/// are read.
+/// Nor does a line begin with the one it was drawn over (`\r`, or an erased
+/// line). Nothing else changes: a colour on one line does not decide how the
+/// others are read.
 fn plain_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let coloured = memchr::memchr(0x1b, text.as_bytes()).is_some();
     text.lines().map(move |line| match coloured {
-        true => Cow::Owned(clean::without_escapes(line)),
-        false => Cow::Borrowed(line),
+        true => {
+            let drawn = line.rsplit_once("\x1b[2K").map(|(_, drawn)| drawn);
+            let plain = clean::without_escapes(drawn.unwrap_or(line));
+            let blank = plain.trim_start_matches('\r').is_empty();
+            let plain = if blank && drawn.is_some() {
+                clean::without_escapes(line)
+            } else {
+                plain
+            };
+            match plain.trim_start_matches('\r') {
+                shown if shown.len() == plain.len() => Cow::Owned(plain),
+                shown => Cow::Owned(shown.to_owned()),
+            }
+        }
+        false => Cow::Borrowed(line.trim_start_matches('\r')),
     })
 }
 
@@ -3506,35 +3596,50 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
                 .map(|c| (i, c.get(1).unwrap().as_str()))
         })
         .collect();
+    // What each section is about, as the summary names it: a test that failed
+    // and its teardown that did too have one each.
+    let about: Vec<(&str, &str)> = sections
+        .iter()
+        .map(|&(_, title)| {
+            ["ERROR at setup of ", "ERROR at teardown of "]
+                .iter()
+                .find_map(|prefix| title.strip_prefix(prefix))
+                .map_or(("FAILED", title), |test| ("ERROR", test))
+        })
+        .collect();
     // Sections by the test they name: `test_x`, the `test_x` of
     // `TestCase.test_x`, or the file of `ERROR collecting FILE`.
-    let mut titles: HashMap<&str, Vec<usize>> = HashMap::default();
-    for (k, (_, title)) in sections.iter().enumerate() {
-        let test = title.strip_prefix("ERROR collecting ").unwrap_or_else(|| {
-            let named = title.find('[').unwrap_or(title.len());
-            &title[title[..named].rfind('.').map_or(0, |i| i + 1)..]
-        });
-        titles.entry(test).or_default().push(k);
+    let mut titles: HashMap<(&str, &str), Vec<usize>> = HashMap::default();
+    for (k, &(kind, title)) in about.iter().enumerate() {
+        let named = match title.strip_prefix("ERROR collecting ") {
+            Some(file) => ("ERROR", file),
+            None => {
+                let named = title.find('[').unwrap_or(title.len());
+                let test = &title[title[..named].rfind('.').map_or(0, |i| i + 1)..];
+                (kind, test)
+            }
+        };
+        titles.entry(named).or_default().push(k);
     }
     // Sections by their whole title, `TestCase.test_x`: two classes may each
     // have a test of this name.
-    let mut whole: HashMap<&str, Vec<usize>> = HashMap::default();
-    for (k, (_, title)) in sections.iter().enumerate() {
-        whole.entry(title).or_default().push(k);
+    let mut whole: HashMap<(&str, &str), Vec<usize>> = HashMap::default();
+    for (k, &named) in about.iter().enumerate() {
+        whole.entry(named).or_default().push(k);
     }
     // The last `file:line` of each section, and the first section of a title
     // (a whole one or not) that goes through a file. Read once, and only when
     // a summary asks.
     type Located<'t> = (
         Vec<Option<(&'t str, &'t str)>>,
-        HashMap<(bool, &'t str, &'t str), usize>,
+        HashMap<(bool, (&'t str, &'t str), &'t str), usize>,
     );
     let read_sections = || -> Located<'_> {
         let mut last = vec![None; sections.len()];
         let mut through = HashMap::default();
         for (test, titled) in &titles {
             for &k in titled {
-                let title = sections[k].1;
+                let title = about[k];
                 let start = sections[k].0 + 1;
                 let end = sections.get(k + 1).map_or(lines.len(), |s| s.0);
                 for location in lines[start..end]
@@ -3567,14 +3672,18 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
             Some(i) => title[..i].replace("::", ".") + &title[i..],
             None => title.replace("::", "."),
         };
-        let (exact, test, titled) = match whole.get(title.as_str()) {
+        let (exact, test, titled) = match whole.get(&(kind, title.as_str())) {
             Some(titled) => (true, title.as_str(), titled.as_slice()),
-            None => (false, test, titles.get(test).map_or(&[][..], Vec::as_slice)),
+            None => (
+                false,
+                test,
+                titles.get(&(kind, test)).map_or(&[][..], Vec::as_slice),
+            ),
         };
         let location = match titled {
             [] => None,
             [only] => Some(*only),
-            _ => located.1.get(&(exact, test, file)).copied(),
+            _ => located.1.get(&(exact, (kind, test), file)).copied(),
         }
         .and_then(|k| located.0[k])
         .map(|(file, line)| format!("{file}:{line}"));
@@ -3590,6 +3699,8 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
         report.close(ids.into_iter().map(failure).collect(), failed, run);
     };
     let mut start = None;
+    // Where the last run ended: with `-q`, no line says where the next begins.
+    let mut ended = 0;
     let mut summary = false;
     let mut ids: Vec<(&str, &str)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -3610,13 +3721,34 @@ fn pytest_failures(lines: &[&str], report: &mut Report) {
                 // Another run's: this one's summary names what failed.
                 continue;
             }
-            let run = start.take().unwrap_or(i)..i + 1;
+            let quiet = if line.starts_with('=') { i } else { ended };
+            let run = start.take().unwrap_or(quiet)..i + 1;
             close(std::mem::take(&mut ids), Some(failed), run);
+            ended = i + 1;
             summary = false;
         }
     }
     if !ids.is_empty() {
         close(ids, None, 0..0);
+    }
+}
+
+/// unittest names its failures as no other line does, and is not read for them.
+/// A run that passed says so (`Ran 3 tests in 0.1s`, then `OK`), which clears
+/// what its tests printed above.
+fn unittest_passes(lines: &[&str], report: &mut Report) {
+    let mut start = 0;
+    let mut ran = false;
+    for (i, line) in lines.iter().enumerate() {
+        if UNITTEST_RAN.is_match(line) {
+            ran = true;
+        } else if ran && !line.is_empty() {
+            if *line == "OK" || line.starts_with("OK (") {
+                report.close(Named::new(), Some(0), start..i + 1);
+            }
+            start = i + 1;
+            ran = false;
+        }
     }
 }
 
@@ -3830,10 +3962,21 @@ impl<'t> GoTests<'t> {
 fn go_failures(lines: &[&str], report: &mut Report) {
     // Where a Go test failed: its log line (`file_test.go:N:`) or, after a
     // panic, the deepest frame outside the Go toolchain (the crash site).
+    // The toolchain's own frames tell where its sources are, and so which of
+    // the others are the standard library's.
+    let mut toolchains: Vec<&str> = Vec::new();
+    for line in lines.iter().filter(|l| l.contains(".go:")) {
+        if let Some(root) = GO_TOOLCHAIN.captures(line).and_then(|c| c.get(1))
+            && !toolchains.contains(&root.as_str())
+        {
+            toolchains.push(root.as_str());
+        }
+    }
     let located = |l: &str| {
         (l.contains(".go:") && !l.contains("/src/runtime/") && !l.contains("/src/testing/"))
             .then(|| GO_LOCATION.captures(l))
             .flatten()
+            .filter(|c| !toolchains.iter().any(|root| c[1].starts_with(root)))
             .map(|c| format!("{}:{}", &c[1], &c[2]))
     };
     /// What the lines below one lead to: a line with a location, or the
@@ -3902,8 +4045,21 @@ fn go_failures(lines: &[&str], report: &mut Report) {
     // `FAIL`, or panics. A `PASS` after a failure is another binary's or a
     // line a test logged.
     let (mut passes, mut fails) = (false, false);
+    // The tests a panic was read in, each with whether something had failed
+    // before: one that passes had another program print it.
+    let mut panicked: Vec<(&str, bool)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if let Some(fail) = GO_FAIL.captures(line) {
+        if line.trim_start().starts_with("--- PASS: ")
+            && let Some(at) = panicked
+                .iter()
+                .position(|&(name, _)| result(i) == Some(name))
+        {
+            let (name, before) = panicked.remove(at);
+            if let Some(at) = named.iter().rposition(|(_, f)| f.name == name) {
+                named.remove(at);
+            }
+            fails = before || !panicked.is_empty();
+        } else if let Some(fail) = GO_FAIL.captures(line) {
             let name = fail.get(1).unwrap().as_str();
             let location = tests.location(name).or_else(|| under(i));
             let name = name.to_owned();
@@ -3916,6 +4072,7 @@ fn go_failures(lines: &[&str], report: &mut Report) {
             package = format!("go {packages}");
             tests = GoTests::default();
             streaming = None;
+            panicked.clear();
             (passes, fails) = (false, false);
         } else if let Some(marker) = GO_MARKER.captures(line) {
             let name = marker.get(2).unwrap().as_str();
@@ -3928,6 +4085,7 @@ fn go_failures(lines: &[&str], report: &mut Report) {
                 });
                 if next.is_some_and(|l| l.starts_with("panic: ")) {
                     let location = tests.location(name).or_else(|| under(i));
+                    panicked.push((name, fails));
                     let name = name.to_owned();
                     named.push((package.clone(), Failure { name, location }));
                 }
@@ -4321,8 +4479,10 @@ fn view(
             0
         } else if says(&STRONG) {
             1
-        } else {
+        } else if says(&WEAK) {
             2
+        } else {
+            3
         }
     };
     if let Some(text) = original

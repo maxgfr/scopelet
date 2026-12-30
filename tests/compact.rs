@@ -4426,3 +4426,279 @@ fn identical_records_are_counted_on_one_line() {
         "{text}"
     );
 }
+
+/// A query's text that fits its budget is shown whole: the one status that
+/// differs is not one of three similar lines.
+#[test]
+fn a_query_result_that_fits_folds_identical_lines_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Some(dir.path().into())).unwrap();
+    let data = |texts: &[&str]| {
+        let mut data = Dataset::default();
+        for (i, text) in texts.iter().enumerate() {
+            scopelet::sources::ingest(
+                &mut data,
+                &store,
+                &format!("log{i}"),
+                text.as_bytes().to_vec(),
+                None,
+                scopelet::model::Format::Text,
+            )
+            .unwrap();
+        }
+        data
+    };
+    let few = "GET /health 200\nGET /health 500\nGET /health 200\n";
+    let text = compress::compact(&data(&[few]), &store, 4096).unwrap();
+    assert!(text.contains("GET /health 500"), "{text}");
+    assert!(first_line(&text).ends_with(" complete]\n"), "{text}");
+    // Texts that fit one by one and not together still fold.
+    let many: String = (0..60).map(|i| format!("step {i} done\n")).collect();
+    let text = compress::compact(&data(&[&many, &many, &many]), &store, 1024).unwrap();
+    assert!(text.contains(" similar=60 "), "{text}");
+}
+
+/// A lockfile's diff cut in the middle of its hunk hides no line of what the
+/// next command printed, though it is indented as context is.
+#[test]
+fn a_cut_lockfile_diff_does_not_hide_the_next_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for (old, new) in [(0, 300), (50, 300)] {
+        let packages: String = (0..100)
+            .map(|i| format!("+name = \"{}\"\n+version = \"1.0.0\"\n", letters(i)))
+            .collect();
+        let raw = format!(
+            "diff --git a/uv.lock b/uv.lock\nindex 1..2 100644\n--- a/uv.lock\n+++ b/uv.lock\n@@ -111,{old} +112,{new} @@\n{packages}  \u{d7} No solution found when resolving dependencies:\n  \u{2570}\u{2500}\u{25b6} Because httpx is pinned twice\n"
+        );
+        let text = anchored(dir.path(), &raw, Some(Profile::Git), &[]);
+        assert!(
+            text.contains("file=uv.lock changed=+200/-0 omitted"),
+            "{text}"
+        );
+        assert!(text.contains("No solution found"), "{text}");
+        assert!(text.contains("httpx is pinned twice"), "{text}");
+    }
+}
+
+/// `--word-diff` marks changes inside its lines: they are not counted as none.
+#[test]
+fn a_word_diff_of_a_lockfile_is_not_summarized_as_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (0..150)
+        .map(|i| {
+            format!(
+                "{}:\n  version [-\"1.0.0\"-]{{+\"1.0.1\"+}}\n\n",
+                letters(i)
+            )
+        })
+        .collect();
+    let raw = format!(
+        "diff --git a/yarn.lock b/yarn.lock\nindex 1..2 100644\n--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1,450 +1,450 @@\n{body}"
+    );
+    let text = anchored(dir.path(), &raw, Some(Profile::Git), &[]);
+    assert!(!text.contains("changed=+0/-0"), "{text}");
+    assert!(text.contains("{+\"1.0.1\"+}"), "{text}");
+}
+
+/// A search for `error` finds diagnostics only: the first matches of each file
+/// still go before the others of the largest.
+#[test]
+fn matches_that_are_diagnostics_leave_room_for_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = String::new();
+    for (file, count) in [("api", 250), ("auth", 2), ("web", 250)] {
+        for i in 1..=count {
+            raw.push_str(&format!(
+                "logs/{file}.log:{i}: ERROR request {} refused\n",
+                letters(i)
+            ));
+        }
+    }
+    let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    let auth = text
+        .find("logs/auth.log")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(text[auth..].contains(&format!("2: ERROR request {} refused", letters(2))));
+    assert!(text.contains("file=logs/api.log more="), "{text}");
+    assert!(text.contains("logs/web.log"), "{text}");
+}
+
+/// A table too long to show whole keeps both ends of what it ranks alike, and
+/// a warning goes before what is no diagnostic.
+#[test]
+fn a_partial_table_shows_its_end_and_its_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |odd: usize, level: [&str; 2], message: [&str; 2]| -> String {
+        (0..1000)
+            .map(|i| {
+                let at = usize::from(i == odd);
+                json!({"level":level[at],"msg":message[at],"seq":i}).to_string() + "\n"
+            })
+            .collect()
+    };
+    let raw = rows(998, ["ERROR", "ERROR"], ["connection refused", "disk full"]);
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("\ndisk full,998\n"), "{text}");
+    let raw = rows(500, ["INFO", "WARN"], ["health check", "replica lag"]);
+    let text = compress(dir.path(), raw.as_bytes(), 4096);
+    assert!(text.contains("\nWARN,replica lag,500\n"), "{text}");
+}
+
+/// A few lines have a state when most of them share one value, however many
+/// others there are; a counter over as few is none.
+#[test]
+fn four_statuses_among_a_few_lines_are_all_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise = "heartbeat\n".repeat(1000);
+    let raw: String = (0..12)
+        .map(|i| {
+            let status = [304, 404, 503].get(11 - i).unwrap_or(&200);
+            format!("GET /items/{i} {status}\n")
+        })
+        .chain([noise.clone()])
+        .collect();
+    let text = compress(dir.path(), raw.as_bytes(), 2048);
+    for status in [" 304\n", " 404\n", " 503\n"] {
+        assert!(text.contains(status), "{text}");
+    }
+    let raw: String = (0..14)
+        .map(|i| format!("worker took slot {}\n", i % 7))
+        .chain([noise])
+        .collect();
+    let text = compress(dir.path(), raw.as_bytes(), 2048);
+    assert!(text.contains(" similar=14 last=14 "), "{text}");
+}
+
+/// Where a failure happened is shown under it, though a warning named the same
+/// place before.
+#[test]
+fn the_location_of_an_error_is_shown_even_when_a_warning_named_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = String::new();
+    for i in 1..=150 {
+        raw.push_str(&format!(
+            "Warning: deprecated option\n    at loadConfig (config.ts:{i}:9)\n"
+        ));
+    }
+    raw.push_str("TypeError: Cannot read properties of undefined\n    at loadConfig (config.ts:75:9)\n    at main (app.ts:10:2)\n");
+    let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+    let error = text
+        .find("TypeError: Cannot")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(text[error..].contains("(config.ts:75:9)"), "{text}");
+}
+
+/// A test and its teardown that both failed are located each by its own
+/// section.
+#[test]
+fn a_teardown_error_is_located_by_its_own_section() {
+    let dir = tempfile::tempdir().unwrap();
+    for (test, title) in [
+        ("test_db.py::test_x", "test_x"),
+        ("test_db.py::TestDb::test_x", "TestDb.test_x"),
+    ] {
+        for phase in ["teardown", "setup"] {
+            let raw = format!(
+                "{}==== ERRORS ====\n____ ERROR at {phase} of {title} ____\n\nconftest.py:27: RuntimeError\n==== FAILURES ====\n____ {title} ____\n\ntest_db.py:10: AssertionError\n==== short test summary info ====\nFAILED {test} - assert 1 == 2\nERROR {test} - RuntimeError\n==== 1 failed, 200 passed, 1 error in 1.00s ====\n",
+                "test_a.py::test_ok PASSED\n".repeat(200)
+            );
+            let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+            assert!(
+                text.contains(&format!(
+                    "\nfailed=2: {test} (test_db.py:10), {test} (conftest.py:27)\n"
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// jest erases its progress before it writes a header over it.
+#[test]
+fn a_redrawn_header_still_names_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for redraw in [
+        "\r\x1b[2K",
+        "\x1b[2K\r",
+        "\r",
+        "RUNS src/cart.test.ts\r\x1b[2K",
+    ] {
+        let raw = format!(
+            "{}FAIL src/tax.test.ts\n  \u{25cf} validates input\n      at assert (src/tax.test.ts:12:8)\n{redraw}\x1b[31mFAIL\x1b[39m src/cart.test.ts\n  \u{25cf} validates input\n      at assert (src/cart.test.ts:17:22)\n\nTests: 2 failed, 200 passed\n",
+            "PASS src/ok.test.ts\n".repeat(200)
+        );
+        let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+        assert!(
+            text.contains("\nfailed=2: validates input (src/tax.test.ts:12), validates input (src/cart.test.ts:17)\n"),
+            "{redraw:?}: {text}"
+        );
+    }
+}
+
+/// A Go test that expects a program to panic passes: its verdict says so.
+#[test]
+fn a_panic_a_passing_go_test_printed_is_no_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = "=== RUN   TestOk\n--- PASS: TestOk (0.00s)\n".repeat(150);
+    let panic =
+        "panic: simulated crash\n\ngoroutine 1 [running]:\nmain.main()\n\t/work/main.go:19 +0x2a\n";
+    let raw = format!(
+        "{ok}=== RUN   TestChild\n{panic}--- PASS: TestChild (0.01s)\nPASS\nok  \texample.org/cli\t0.031s\n"
+    );
+    let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+    assert!(!text.contains("failed="), "{text}");
+    // Without a verdict of its own, or behind another's, it stands.
+    let raw = format!(
+        "{ok}=== RUN   TestChild\n{panic}FAIL\texample.org/cli\t0.031s\n=== RUN   TestChild\n--- PASS: TestChild (0.01s)\nPASS\nok  \texample.org/b\t0.031s\n"
+    );
+    let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+    assert!(
+        text.contains("\nfailed=1: TestChild (/work/main.go:19)\n"),
+        "{text}"
+    );
+}
+
+/// A panic inside the standard library is located where the program called it.
+#[test]
+fn a_go_panic_is_located_outside_of_the_standard_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = "=== RUN   TestOk\n--- PASS: TestOk (0.00s)\n".repeat(150);
+    for root in ["/usr/local/go", "/opt/homebrew/Cellar/go/1.26.0/libexec"] {
+        let raw = format!(
+            "{ok}=== RUN   TestParse\n--- FAIL: TestParse (0.00s)\npanic: regexp: Compile [recovered]\n\ngoroutine 31 [running]:\ntesting.tRunner.func1.2()\n\t{root}/src/testing/testing.go:2133 +0x1a0\npanic()\n\t{root}/src/runtime/panic.go:859 +0x120\nregexp.MustCompile()\n\t{root}/src/regexp/regexp.go:313 +0xb4\nexample.org/mod.TestParse()\n\t/work/src/mod/parser_test.go:40 +0x8\nFAIL\texample.org/mod\t0.02s\nFAIL\n"
+        );
+        let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+        assert!(
+            text.contains("\nfailed=1: TestParse (/work/src/mod/parser_test.go:40)\n"),
+            "{text}"
+        );
+    }
+}
+
+/// Where a capture left out its middle is shown in a flood of diagnostics, and
+/// in a listing.
+#[test]
+fn the_place_of_a_capture_gap_is_always_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let errors: String = (0..3000)
+        .map(|i| format!("error: {} went wrong in {}\n", letters(i), letters(i * 7)))
+        .collect();
+    let files: String = (0..3000)
+        .map(|i| format!("src/{}/{}.rs\n", letters(i / 2), letters(i)))
+        .collect();
+    for (raw, profile) in [(errors, Profile::Tests), (files, Profile::Search)] {
+        let at = raw[..raw.len() / 2].rfind('\n').unwrap() + 1;
+        let gap = scopelet::process::Gap {
+            at,
+            bytes: 70,
+            lines: 7,
+        };
+        let marked = String::from_utf8(gap.mark(raw.into_bytes())).unwrap();
+        let text = anchored(dir.path(), &marked, Some(profile), &[]);
+        assert!(first_line(&text).contains(" omitted="), "{text}");
+        assert!(
+            text.contains("[... 7 lines (70 bytes) left out here: "),
+            "{text}"
+        );
+    }
+}
