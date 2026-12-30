@@ -307,9 +307,14 @@ fn known_tool(args: &[String]) -> bool {
     let second = args.get(1).map(String::as_str).unwrap_or("");
     let has = |flag: &str| args.iter().any(|a| a == flag);
     match args.first().map(|a| name(a)) {
-        Some("jest" | "eslint" | "mypy" | "ruff") => true,
-        // `-w` watches (for jest it is a worker count).
-        Some("tsc") => !has("-w"),
+        Some("jest" | "eslint" | "mypy") => true,
+        Some("ruff") => !ruff_watches(args),
+        // `-w` watches (for jest it is a worker count). The compiler reads its
+        // options in any case, behind one dash or two.
+        Some("tsc") => !args.iter().any(|a| {
+            let option = a.trim_start_matches('-').to_ascii_lowercase();
+            a.starts_with('-') && matches!(option.as_str(), "w" | "watch")
+        }),
         Some("pytest") => !pytest_loops(args),
         // `uv run python -m pytest`: the module, as for a bare `python`.
         Some("python" | "python3") => {
@@ -338,19 +343,57 @@ fn known_tool(args: &[String]) -> bool {
     }
 }
 
-/// pytest's `-f` (`--looponfail`) reruns failing tests until interrupted,
-/// alone or in a cluster (`-xf`). A letter after one of pytest's options
-/// that take a value (`-rf`, `-kfoo`) is that value, not `-f`.
-fn pytest_loops(args: &[String]) -> bool {
+/// Ruff's `-w` is short for `--watch`, alone or in a cluster; what follows
+/// `-o` is the name of its output file.
+fn ruff_watches(args: &[String]) -> bool {
     args.iter().any(|a| {
         a.strip_prefix('-')
             .filter(|cluster| !cluster.starts_with('-'))
-            .is_some_and(|cluster| {
-                cluster
-                    .chars()
-                    .take_while(|c| !"rkmpcoWnN".contains(*c))
-                    .any(|c| c == 'f')
-            })
+            .is_some_and(|cluster| cluster.chars().take_while(|&c| c != 'o').any(|c| c == 'w'))
+    })
+}
+
+/// `go test -fuzz` runs until it is interrupted, unless `-fuzztime` ends it.
+fn go_fuzzes(args: &[String]) -> bool {
+    let has = |option: &str| {
+        args.iter().any(|a| {
+            let name = a.strip_prefix("--").or_else(|| a.strip_prefix('-'));
+            let name = name.map(|n| n.strip_prefix("test.").unwrap_or(n));
+            name.is_some_and(|n| n.split('=').next() == Some(option))
+        })
+    };
+    has("fuzz") && !has("fuzztime")
+}
+
+/// Whether a Gradle or Maven line runs an application (`bootRun`,
+/// `:app:run`, `spring-boot:run`, `quarkus:dev`), which may never end, or a
+/// test that waits for a debugger.
+fn runs_application(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.rsplit(':').next(),
+            Some("run" | "bootRun" | "dev" | "quarkusDev")
+        ) || a == "--debug-jvm"
+            || a.starts_with("-Dmaven.surefire.debug")
+            || a.starts_with("-Dmaven.failsafe.debug")
+    })
+}
+
+/// pytest's `-f` (`--looponfail`) reruns failing tests until interrupted,
+/// alone or in a cluster (`-xf`), and `--trace` opens a debugger. A letter
+/// after one of pytest's options that take a value (`-rf`, `-kfoo`) is that
+/// value, not `-f`.
+fn pytest_loops(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--trace"
+            || a.strip_prefix('-')
+                .filter(|cluster| !cluster.starts_with('-'))
+                .is_some_and(|cluster| {
+                    cluster
+                        .chars()
+                        .take_while(|c| !"rkmpcoWnN".contains(*c))
+                        .any(|c| c == 'f')
+                })
     })
 }
 
@@ -453,6 +496,7 @@ pub fn profile(args: &[String]) -> Option<Profile> {
         }
         "pytest" if pytest_loops(args) => None,
         "pytest" | "mypy" => tests,
+        "ruff" if ruff_watches(args) => None,
         "ruff" if matches!(second, "check" | "format") && (second == "check" || has("--check")) => {
             tests
         }
@@ -483,11 +527,14 @@ pub fn profile(args: &[String]) -> Option<Profile> {
         "bun" if second == "test" => tests,
         "bun" if matches!(second, "install" | "i" | "add") => install,
         "make" if matches!(second, "test" | "check" | "build" | "lint") => tests,
+        "go" if second == "test" && go_fuzzes(args) => None,
         "go" if matches!(second, "test" | "build" | "vet") => tests,
-        // Gradle's `-t` is `--continuous`; `dotnet watch` reruns on changes.
+        // Gradle's `-t` is `--continuous`.
         "gradle" | "gradlew" if has("-t") => None,
-        "dotnet" if second == "watch" => None,
-        "gradle" | "gradlew" | "mvn" | "mvnw" | "dotnet"
+        // What follows `dotnet run` is the application's.
+        "dotnet" => matches!(second, "test" | "build").then_some(Profile::Tests),
+        "gradle" | "gradlew" | "mvn" | "mvnw" if runs_application(&args[1..]) => None,
+        "gradle" | "gradlew" | "mvn" | "mvnw"
             if args[1..]
                 .iter()
                 .any(|a| matches!(a.as_str(), "test" | "build" | "check" | "verify")) =>
@@ -596,7 +643,10 @@ fn gh(args: &[String]) -> Option<Profile> {
         "-q",
         "--jq",
     ];
-    if args.iter().any(|a| a == "-w" || a == "--web") {
+    if args
+        .iter()
+        .any(|a| a == "-w" || a == "--web" || a.starts_with("--web="))
+    {
         return None;
     }
     match (args.get(1)?.as_str(), args.get(2)?.as_str()) {

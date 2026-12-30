@@ -447,11 +447,13 @@ while they fit, then the first lines of the first one left out: each block is
 named `name:A-B omitted`; no line is shown without its file. Codex's grammar and what it
 wraps are unchanged. The shell grammar and permission envelope remain in
 force. Watch/debug/interactive forms (`--watch`, `--watchAll`, `--watch-path`,
-`tsc -w`, Gradle's `--continuous`/`-t`, pytest's `-f`/`--looponfail`, `dotnet
-watch`, `playwright test --ui`/`--ui-port`/`--ui-host`/`--debug`, `--pdb`,
-`--interactive`; `-f` in a cluster such as `pytest -xf` too, `--watch=false`
-too since Node keeps watching with it, Jest's `--watchAll=false` not) and
-unrecognized syntax stay
+`tsc -w` in any case, `ruff -w`, Gradle's `--continuous`/`-t`, pytest's
+`-f`/`--looponfail`, `go test -fuzz` without `-fuzztime`, `playwright test
+--ui`/`--ui-port`/`--ui-host`/`--debug`, `--pdb`, pytest's `--trace`,
+`--debug-jvm`, `-Dmaven.surefire.debug`, `--interactive`; `-f` in a cluster such as `pytest -xf` too, `--watch=false`
+too since Node keeps watching with it, Jest's `--watchAll=false` not),
+applications that are run (`dotnet` other than `test` and `build`, Gradle and
+Maven with a `run`, `bootRun` or `dev` task) and unrecognized syntax stay
 native. Every eligible command executes once; stdout/stderr and process status
 remain independent of presentation.
 
