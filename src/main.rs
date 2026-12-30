@@ -417,9 +417,15 @@ fn top_view(
     const NOTE: &str =
         "--top limited this view; the artifact holds every record (page it with expand --offset).";
     let artifact = store.put_json(data)?;
+    // Field by field: a clone would copy every record to show a few.
     let shown = Dataset {
+        schema_version: data.schema_version,
+        scan_complete: data.scan_complete,
+        examined: data.examined,
+        skipped: data.skipped.clone(),
+        notes: data.notes.clone(),
+        snapshots: data.snapshots.clone(),
         records: data.records[..top].to_vec(),
-        ..data.clone()
     };
     // Leave room for the note and the larger counts patched in below.
     let mut view = render::render_stored(&shown, artifact, mode, budget - NOTE.len() - 64, 0)?;
@@ -785,18 +791,12 @@ fn execute(cli: Cli) -> Result<i32> {
                 // Preserve both streams even if parsing one fails.
                 let stdout_blob = store.put("blob", stdout)?;
                 let stderr_blob = store.put("blob", stderr)?;
-                let parsed = (|| -> Result<()> {
-                    sources::ingest(&mut data, &store, "stdout", stdout.to_vec(), None, format)?;
-                    sources::ingest(
-                        &mut data,
-                        &store,
-                        "stderr",
-                        stderr.to_vec(),
-                        None,
-                        Format::Text,
-                    )?;
-                    Ok(())
-                })();
+                let mut ingest = |name, blob: &String, bytes: &[u8], format| {
+                    let (blob, bytes) = (blob.clone(), bytes.to_vec());
+                    sources::ingest_stored(&mut data, name, blob, bytes, None, format)
+                };
+                let parsed = ingest("stdout", &stdout_blob, stdout, format)
+                    .and_then(|()| ingest("stderr", &stderr_blob, stderr, Format::Text));
                 if let Err(error) = parsed {
                     print(
                         &json!({"exit_code":code,"capture_complete":whole,"parse_error":format!("{error:#}"),"stdout":stdout_blob,"stderr":stderr_blob}),
@@ -956,7 +956,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     return Ok(());
                 }
                 if id.starts_with("artifact:") {
-                    let read = store.dataset(&id);
+                    let read = store.dataset_from(&bytes);
                     if manifest {
                         let schema = scopelet::store::artifact_schema(&bytes)?;
                         // Without its original, an artifact still names it.

@@ -693,16 +693,24 @@ impl Store {
     }
 
     fn load_dataset(&self, id: &str, records: bool) -> Result<crate::model::Dataset> {
-        use crate::model::{Dataset, DatasetRef};
         ensure!(
             id.starts_with("artifact:"),
             "expected an artifact reference"
         );
-        let bytes = self.get(id)?;
-        match artifact_schema(&bytes)? {
+        self.parse_dataset(&self.get(id)?, records)
+    }
+
+    /// `dataset` of an artifact whose verified bytes `get` already returned.
+    pub fn dataset_from(&self, bytes: &[u8]) -> Result<crate::model::Dataset> {
+        self.parse_dataset(bytes, true)
+    }
+
+    fn parse_dataset(&self, bytes: &[u8], records: bool) -> Result<crate::model::Dataset> {
+        use crate::model::{Dataset, DatasetRef};
+        match artifact_schema(bytes)? {
             1 => {
                 let mut data: Dataset =
-                    serde_json::from_slice(&bytes).context("invalid dataset artifact")?;
+                    serde_json::from_slice(bytes).context("invalid dataset artifact")?;
                 if !records {
                     data.records.clear();
                 }
@@ -710,7 +718,7 @@ impl Store {
             }
             2 => {
                 let head: DatasetRef =
-                    serde_json::from_slice(&bytes).context("invalid dataset artifact")?;
+                    serde_json::from_slice(bytes).context("invalid dataset artifact")?;
                 let from = &head.records_from;
                 let records = if records {
                     ensure!(

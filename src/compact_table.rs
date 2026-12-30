@@ -523,6 +523,10 @@ pub(crate) fn projection(
 pub(crate) fn envelope(value: &Value, limit: usize) -> Option<String> {
     let object = value.as_object()?;
     let (key, items) = dominant(value)?;
+    // A row takes a byte at least: too many of them are not copied to see it.
+    if items.len() > limit {
+        return None;
+    }
     let first = items[0].as_object()?;
     if !items
         .iter()

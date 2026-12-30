@@ -335,6 +335,18 @@ pub fn ingest(
     format: Format,
 ) -> Result<()> {
     let blob = store.put("blob", &raw)?;
+    ingest_stored(data, source, blob, raw, local_path, format)
+}
+
+/// `ingest` of an original already stored as `blob`.
+pub fn ingest_stored(
+    data: &mut Dataset,
+    source: &str,
+    blob: String,
+    raw: Vec<u8>,
+    local_path: Option<String>,
+    format: Format,
+) -> Result<()> {
     data.snapshots.push(Snapshot {
         source: source.into(),
         blob: blob.clone(),
