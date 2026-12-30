@@ -62,9 +62,9 @@ pub fn is_wrapper(args: &[String]) -> bool {
         || args.get(1).is_some_and(|a| wrapper_launcher(a))
 }
 
-/// The `scopelet` or `rtk` program.
+/// The `scopelet` or `rtk` program, or the variable the skill names it by.
 fn wrapper_program(word: &str) -> bool {
-    matches!(name(word), "scopelet" | "rtk")
+    matches!(name(word), "scopelet" | "rtk" | "$SCOPELET_BIN") || word.starts_with("${SCOPELET_BIN")
 }
 
 /// The skill's Node launcher, run as `node .../scopelet.mjs`.
@@ -159,6 +159,14 @@ fn reads_files(args: &[String]) -> Option<Profile> {
     (files > 0).then_some(Profile::FileRead)
 }
 
+/// A reserved word in front of a command.
+fn leads(word: &str) -> bool {
+    matches!(
+        word,
+        "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "time"
+    )
+}
+
 /// The simple commands of a command line, split on `;`, `&`, `|` and
 /// newlines outside quotes, without redirections or leading assignments.
 /// Words keep `$`, globs and the like as literal text: this reading only
@@ -169,6 +177,8 @@ pub(crate) fn lenient_commands(command: &str) -> Vec<Vec<String>> {
     let mut word = String::new();
     let mut started = false;
     let mut chars = command.chars().peekable();
+    // The open `case`s: whether each is at the pattern of an arm, which is data.
+    let mut cases: Vec<bool> = Vec::new();
     let finish = |words: &mut Vec<String>, word: &mut String, started: &mut bool| {
         if *started {
             words.push(std::mem::take(word));
@@ -187,10 +197,7 @@ pub(crate) fn lenient_commands(command: &str) -> Vec<Vec<String>> {
             // A reserved word leading a command is not its program; a loop
             // or case header and a closing word run nothing themselves.
             if argv.is_empty() {
-                if matches!(
-                    word.as_str(),
-                    "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "time"
-                ) {
+                if leads(&word) {
                     continue;
                 }
                 if matches!(
@@ -256,7 +263,24 @@ pub(crate) fn lenient_commands(command: &str) -> Vec<Vec<String>> {
                     continue;
                 }
                 finish(&mut words, &mut word, &mut started);
+                let first = words.iter().find(|word| !leads(word));
+                match first.map(String::as_str) {
+                    Some("esac") => drop(cases.pop()),
+                    _ if cases.last() == Some(&true) => {
+                        words.clear();
+                        *cases.last_mut().unwrap() = c != ')';
+                    }
+                    Some("case") => cases.push(c != ')'),
+                    _ => {}
+                }
                 end(&mut commands, &mut words);
+                // `;;`, `;&` and `;;&` end an arm.
+                if c == ';' && chars.next_if(|c| matches!(c, ';' | '&')).is_some() {
+                    chars.next_if_eq(&'&');
+                    if let Some(pattern) = cases.last_mut() {
+                        *pattern = true;
+                    }
+                }
             }
             c => {
                 word.push(c);
@@ -323,7 +347,7 @@ fn known_tool(args: &[String]) -> bool {
                     args.get(2).map(String::as_str),
                     Some("pytest" | "unittest" | "mypy")
                 )
-                && !pytest_loops(args)
+                && !(has("pytest") && pytest_loops(args))
         }
         Some("vitest") => second == "run",
         Some("prettier") => has("--check"),
@@ -513,7 +537,7 @@ pub fn profile(args: &[String]) -> Option<Profile> {
                 (matches!(
                     args.get(2).map(String::as_str),
                     Some("pytest" | "unittest" | "mypy")
-                ) && !pytest_loops(args))
+                ) && !(has("pytest") && pytest_loops(args)))
                 .then_some(Profile::Tests)
             } else {
                 (second.ends_with(".py") && !python_serves(&args[1..])).then_some(Profile::Tests)
@@ -811,7 +835,10 @@ fn search_patterns(args: &[String]) -> Vec<String> {
         } else if arg == "-e" || arg == "--regexp" {
             explicit.extend(args.get(i + 1).cloned());
             i += 1;
-        } else if let Some(value) = arg.strip_prefix("--regexp=") {
+        } else if let Some(value) = arg
+            .strip_prefix("--regexp=")
+            .or_else(|| arg.strip_prefix("-e"))
+        {
             explicit.push(value.to_owned());
         } else if VALUED.contains(&arg) {
             i += 1;
@@ -883,14 +910,22 @@ fn rg_runs_program(args: &[String]) -> bool {
         && has_flag(args, &['z'], &["search-zip"]))
 }
 
-/// Whether a short-flag cluster (`-il`) or a long flag names one of these.
+/// Whether a short-flag cluster (`-il`) or a long flag names one of these. What
+/// follows an option with a value in its cluster is that value (`-e'fix|chore'`).
 fn has_flag(args: &[String], short: &[char], long: &[&str]) -> bool {
+    let valued = match args.first().map(|program| name(program)) {
+        Some("rg") => "ABCEMTdefgjmrt",
+        Some("grep" | "egrep" | "fgrep") => "ABCDdefm",
+        Some("sort") => "kStT",
+        _ => "",
+    };
     args.iter().skip(1).any(|a| {
         if a.starts_with("--") {
             long_option(a, long)
         } else {
             a.strip_prefix('-')
-                .is_some_and(|cluster| cluster.chars().any(|c| short.contains(&c)))
+                .map(|cluster| cluster.split(|c| valued.contains(c)).next().unwrap_or(""))
+                .is_some_and(|flags| flags.contains(short))
         }
     })
 }
@@ -1028,6 +1063,11 @@ mod tests {
             ("sed -n 10,20p", false),
             ("sed -n $p", false),
             ("sed -n /error/p", false),
+            // Letters of a pattern written behind its option are no options.
+            ("rg -efix|chore", false),
+            ("grep -ie lock", false),
+            ("grep -ielock", false),
+            ("grep -ce lock", true),
         ] {
             assert_eq!(
                 filter(&args(command)),
@@ -1048,6 +1088,8 @@ mod tests {
             "sed -n 1w",
             "sed -n /a/b/p",
             "sort -o out",
+            "sort -uo out",
+            "rg -nz x",
             "sort --output=out",
             "uniq in out",
             "rg --pre cat x",
@@ -1089,6 +1131,7 @@ mod tests {
             ("cd sub && rg needle_one", vec!["needle_one"]),
             ("ls -la", vec![]),
             ("rg ab", vec![]),
+            ("rg -n -e'fix|chore' src", vec!["fix", "chore"]),
         ] {
             assert_eq!(anchors(command), expected, "{command}");
         }

@@ -308,7 +308,11 @@ inside a word (`HEAD~1`) is literal; literal `NAME=value` prefixes,
 word or following any `=` or `:`, braces), grouping, `;`, a lone
 `&`, `|&`, `&>`, `>|`, input and
 other redirections, heredocs, newlines, and words starting with `=` or `#`
-leave the command native. Every command in it must be recognized; after a pipe
+leave the command native. So does what the host's shell would not run as
+`/bin/sh` does: a pipeline followed by `&&`, whose status decides what comes
+next and depends on `pipefail`; any pipeline when `SHELLOPTS` names that option
+(one set by a startup file and not exported cannot be seen); and, when `CDPATH`
+is set, a `cd` to a name it would be searched for. Every command in it must be recognized; after a pipe
 only read-only filters are allowed (`grep`, `rg`, `sort` without `-o`, `uniq`,
 `cut`, `tr`, `nl`, `cat`, `jq`, `sed -n` with a print-only script, `head`,
 `tail` without `-f`, `wc`), and a pipeline that already ends in `head`, `tail`,
@@ -432,7 +436,8 @@ logs`/`kubectl logs` without `-f`, `jq` on a file, `gh run view` of a named
 run or job with `--log` or `--log-failed`; without a run it opens a picker,
 and `--web` is never recognized); and file reads (`cat`,
 `nl`, `head`/`tail` without `-f`, print-only `sed -n`). Scopelet itself and
-`rtk` are recognized by the program they run, not by a substring.
+`rtk` are recognized by the program they run, not by a substring; `$SCOPELET_BIN`
+is Scopelet.
 Each recognized command has a profile that sets its byte target: 4 KiB for
 tests, 8 KiB for searches, Git and logs, 16 KiB for file reads and 2 KiB for
 installs. A file read also stays exact up to 32 KiB, and it is not ranked by diagnostic
@@ -444,7 +449,8 @@ grammar rejects: it splits them on `;`, `&&`, `||`, `|` and newlines outside
 quotes, drops redirections, leading assignments and the reserved words that
 open a compound command (`do`, `then`, `else`, `elif`, `if`, `while`,
 `until`, `!`, `{`, `time`), skips loop and case headers and closing words
-(`for …`, `select …`, `case …`, `done`, `fi`, `esac`, `}`), and takes the
+(`for …`, `select …`, `case …`, the pattern of each arm, `done`, `fi`, `esac`,
+`}`), and takes the
 first recognized command (`for f in a b; do cat "$f"; done` reads files), where `cat` of several files or with `-n`/`-b`/`-s`/`-v`
 and `nl` with its numbering options also read files (`sed -n 1,80p a; sed -n
 1,80p b`, `cat a b`, `nl -ba f | sed -n 40,90p`). Claude Code's hook also
@@ -690,7 +696,9 @@ outputs. Codex and OpenCode get no repeat references. Codex does signal a
 compaction (`SessionStart` with source `compact`, before the next model
 request; the hook clears its state on it as above), but its hook rewrites a
 command before it runs and never sees the output. OpenCode's plugin passes no
-compaction on. A repeat is journaled with the bytes it saved. An earlier
+compaction on. Where the state directory cannot be written there are no repeat
+references either, since a compaction could not be recorded, and one that cannot
+be recorded drops the state. A repeat is journaled with the bytes it saved. An earlier
 bare-mode marker is read as that mode.
 
 **Loop notes (Claude Code).** A turn runs from one prompt to the next; a
@@ -731,12 +739,13 @@ replace the output with a view), and OpenCode's plugin has no such channel.
 
 **Relevance anchors.** On `UserPromptSubmit`, the prompt's quoted text, paths
 and file names, snake_case and CamelCase identifiers and error codes (3 to 64
-bytes, at most 32, newest kept) are stored in the context's private state,
+bytes; the last 32 of a prompt, since the request often follows what was
+pasted, and of the context) are stored in the context's private state,
 never in the journal. Bare numbers (lines, counts, years) and tool call ids
 (`toolu_...`) match lines by accident and are never terms, even ones an earlier
 version stored; a prompt the host generates (`<task-notification>`) adds none.
 A tool call adds the terms its command names: the literal pattern of `rg`,
-`grep` or `git grep` (a regular expression with operators names nothing; `|`
+`grep` or `git grep`, also written behind its option (`-e'fix|chore'`; a regular expression with operators names nothing; `|`
 branches split), and the filter of `cargo test NAME`, `pytest -k`, `jest -t`
 or `go test -run`; a subagent also gets its session's prompt terms. Codex
 passes its context key to the wrapped run (`run --auto --session KEY`);

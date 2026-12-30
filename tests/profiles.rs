@@ -670,3 +670,54 @@ fn the_file_read_threshold_applies_wherever_the_profile_is_given() {
             .unwrap();
     assert!(compressed.len() < source.len());
 }
+
+/// `-f` stops unittest at the first failure; it is pytest that loops with it.
+#[test]
+fn an_option_is_read_as_the_module_it_is_given_to_does() {
+    for (command, expected) in [
+        ("python3 -m unittest discover -f", Some(Profile::Tests)),
+        ("uv run python -m unittest -f", Some(Profile::Tests)),
+        ("python3 -m pytest -f", None),
+        ("uv run python -m pytest -f", None),
+    ] {
+        assert_eq!(profile(&args(command)), expected, "{command}");
+    }
+}
+
+/// The variable the skill names the binary by is Scopelet as well, where it is
+/// the program.
+#[test]
+fn scopelet_is_recognized_behind_its_variable() {
+    for command in [
+        "\"$SCOPELET_BIN\" expand last --find x",
+        "$SCOPELET_BIN expand last",
+        "cd a && \"${SCOPELET_BIN}\" expand last",
+        "\"${SCOPELET_BIN:-scopelet}\" expand last | head",
+    ] {
+        assert!(invokes_wrapper(command), "{command}");
+    }
+    assert!(!invokes_wrapper("echo \"$SCOPELET_BIN\""));
+}
+
+/// The pattern of a `case` arm runs nothing: it may be a path or a name.
+#[test]
+fn a_case_pattern_is_no_program() {
+    for (command, expected) in [
+        (
+            "case \"$PWD\" in\n  */client-portal) echo a ;;\n  *) make x ;;\nesac",
+            "echo",
+        ),
+        (
+            "case $x in\n(client-portal|other)\n  true\n  ;;\nsecond-client) ls;;\nesac; date",
+            "true",
+        ),
+        (
+            "case $x in client-portal) case $y in secret) ;; esac ;& other) date ;; esac",
+            "date",
+        ),
+        ("case $x in a) (client-portal; ls) ;; esac", "client-portal"),
+        ("case $x in a) true; esac\ncargo test", "cargo"),
+    ] {
+        assert_eq!(program(command).as_deref(), Some(expected), "{command}");
+    }
+}

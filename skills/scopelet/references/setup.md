@@ -207,7 +207,9 @@ eight recognized commands may be joined by `&&`, preceded by `cd DIR &&` or
 followed by `|| true`; `2>&1` and redirections to `/dev/null` are kept; a
 command may pipe into read-only filters (`grep`, `rg`, `sort`, `uniq`, `cut`,
 `tr`, `nl`, `cat`, `jq`, print-only `sed -n`). A pipeline already ending in
-`head`, `tail`, `wc` or `grep -c`/`-l`/`-q` stays native. Variable prefixes are
+`head`, `tail`, `wc` or `grep -c`/`-l`/`-q` stays native, and so do one followed
+by `&&`, any under an exported `pipefail`, and a `cd` that `CDPATH` would
+resolve. Variable prefixes are
 limited to display, locale and test knobs (`CI`, `NO_COLOR`, `RUST_BACKTRACE`,
 `LC_*`...). Anything else (expansions, `;`, `&`, other redirections, `tee`,
 `xargs`, `awk`) runs natively. Composed commands run through `/bin/sh -c`

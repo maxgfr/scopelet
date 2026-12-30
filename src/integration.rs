@@ -21,9 +21,10 @@ pub enum Agent {
     All,
 }
 const HOSTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Opencode];
-/// OpenCode loads every `plugins/*.js` under its config directory; this marker
-/// is how install and uninstall recognise the file as ours.
-const PLUGIN_MARKER: &str = "ScopeletPlugin";
+/// OpenCode loads every `plugins/*.js` under its config directory; this is how
+/// each one `install` wrote begins, and how it is recognised as ours. A plugin
+/// that merely imports Scopelet's is its author's.
+const PLUGIN_MARKER: &[u8] = b"// ScopeletPlugin";
 const PLUGIN_TEMPLATE: &str = include_str!("opencode_plugin.js");
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -176,7 +177,7 @@ fn validate(agent: Agent, path: &Path, remove: bool) -> Result<()> {
     };
     if agent == Agent::Opencode {
         ensure!(
-            String::from_utf8_lossy(&bytes).contains(PLUGIN_MARKER),
+            bytes.starts_with(PLUGIN_MARKER),
             "refusing to replace {}: not a Scopelet plugin",
             path.display()
         );
@@ -319,8 +320,7 @@ pub fn install(agent: Agent, remove: bool) -> Result<Value> {
             // A whole file rather than a JSON entry: never touch a plugin that
             // is not ours, and keep the same backup discipline as the others.
             ensure!(
-                old.as_deref()
-                    .is_none_or(|b| String::from_utf8_lossy(b).contains(PLUGIN_MARKER)),
+                old.as_deref().is_none_or(|b| b.starts_with(PLUGIN_MARKER)),
                 "refusing to replace {}: not a Scopelet plugin",
                 path.display()
             );
@@ -336,7 +336,7 @@ pub fn install(agent: Agent, remove: bool) -> Result<Value> {
                 let same = directory(&legacy).is_some() && directory(&legacy) == directory(&path);
                 if !same
                     && let Ok(bytes) = fs::read(&legacy)
-                    && String::from_utf8_lossy(&bytes).contains(PLUGIN_MARKER)
+                    && bytes.starts_with(PLUGIN_MARKER)
                 {
                     backup(&config, name, &bytes, "js")?;
                     fs::remove_file(&legacy)?;
@@ -650,6 +650,11 @@ fn command_args(command: &str) -> Option<(Vec<String>, Profile)> {
     use crate::shell::{Joint, Plan};
     let script = crate::shell::parse(command)?;
     let last = script.steps.len() - 1;
+    let set = |name: &str| std::env::var_os(name).unwrap_or_default();
+    // The rewritten line runs in `/bin/sh`, which knows nothing of an option the
+    // host's shell was started with: under `pipefail` a pipeline would answer,
+    // and let the next command run, where it did not.
+    let pipefail = set("SHELLOPTS").to_string_lossy().contains("pipefail");
     // The profile of the first recognized command sets the output budget.
     let mut recognized: Option<Profile> = None;
     for (i, (joint, pipeline)) in script.steps.iter().enumerate() {
@@ -669,7 +674,22 @@ fn command_args(command: &str) -> Option<(Vec<String>, Profile)> {
             {
                 return None;
             }
+            // The shells do not search `CDPATH` in the same order.
+            let sought = !["/", "./", "../"]
+                .iter()
+                .any(|start| first.argv[1].starts_with(start))
+                && !matches!(first.argv[1].as_str(), "." | "..");
+            if sought && !set("CDPATH").is_empty() {
+                return None;
+            }
             continue;
+        }
+        let guards = script
+            .steps
+            .get(i + 1)
+            .is_some_and(|(joint, _)| *joint == Joint::And);
+        if pipeline.len() > 1 && (guards || pipefail) {
+            return None;
         }
         let profile = crate::commands::profile(&first.argv)?;
         if !first
@@ -1003,6 +1023,7 @@ fn claude_result(event: &Value, cache: Cache<'_>) -> Result<Value> {
             // Seen before this result: its other stream holding the same
             // bytes is as new to the conversation as this one.
             if before.saw(hash)
+                && crate::session::writable()
                 && let Some(marker) = compress::repeat_recorded(
                     "claude",
                     program,
@@ -1113,8 +1134,12 @@ fn context(event: &Value, mode: Preference, cache: Cache<'_>) -> Result<Value> {
                 .unwrap_or_default(),
         }
     };
-    let announce = crate::session::update(&key, &change)?.announce;
-    if !announce {
+    let outcome = crate::session::update(&key, &change);
+    if outcome.is_err() && matches!(source, Some("compact" | "clear")) {
+        // No room for a new state, say: none is right, the old one is not.
+        crate::session::forget(&key);
+    }
+    if !outcome?.announce {
         return Ok(json!({}));
     }
     Ok(

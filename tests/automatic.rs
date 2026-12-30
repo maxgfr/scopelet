@@ -881,6 +881,77 @@ fn codex_rewrites_only_simple_commands_and_off_disables_it() {
     cli(dir.path()).args(["mode", "off"]).assert().success();
     assert_eq!(hook(dir.path(), "codex", event), json!({}));
 }
+/// The rewritten line runs in another shell than the host's: what that shell
+/// would do otherwise there is left to the host.
+#[test]
+fn codex_leaves_what_depends_on_the_hosts_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let wraps = |command: &str, env: &[(&str, &str)]| {
+        let event = json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":command}});
+        let output = cli(dir.path())
+            .env_remove("CDPATH")
+            .env_remove("SHELLOPTS")
+            .envs(env.iter().copied())
+            .args(["hook", "codex"])
+            .write_stdin(event.to_string())
+            .output()
+            .unwrap();
+        output.stdout != b"{}\n"
+    };
+    let piped = "python3 verify.py | sort";
+    assert!(wraps(piped, &[]));
+    assert!(wraps(&format!("python3 a.py && {piped}"), &[]));
+    assert!(!wraps(&format!("{piped} && python3 package.py"), &[]));
+    assert!(!wraps(piped, &[("SHELLOPTS", "braceexpand:pipefail")]));
+    let shared = [("CDPATH", "/shared")];
+    assert!(wraps("cd service && python3 check.py", &[]));
+    assert!(!wraps("cd service && python3 check.py", &shared));
+    for place in ["./service", "../service", "/service", ".."] {
+        let command = format!("cd {place} && python3 check.py");
+        assert!(wraps(&command, &shared), "{command}");
+    }
+}
+
+/// A plugin that imports Scopelet's is its author's: it is neither replaced nor
+/// removed.
+#[test]
+fn a_plugin_that_only_names_scopelet_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("opencode/plugins/scopelet.js");
+    let mine = "import ScopeletPlugin from \"../vendor/scopelet.js\";\nexport default { ...ScopeletPlugin };\n";
+    fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    fs::write(&plugin, mine).unwrap();
+    let run = |args: &[&str]| cli(dir.path()).args(args).output().unwrap();
+    for command in ["install", "uninstall"] {
+        let output = run(&[command, "--agent", "opencode"]);
+        assert!(!output.status.success(), "{command}");
+        assert_eq!(fs::read_to_string(&plugin).unwrap(), mine, "{command}");
+    }
+}
+
+/// After a compaction the hook could not record, what the conversation was
+/// shown before may be gone from it: no output is a repeat.
+#[cfg(unix)]
+#[test]
+fn an_unwritable_state_calls_no_output_a_repeat() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "finished job\n".repeat(800);
+    let show = || {
+        let event = json!({"hook_event_name":"PostToolUse","tool_name":"Bash","session_id":"s","tool_input":{"command":"make"},"tool_response":{"stdout":raw,"stderr":"","interrupted":false,"isImage":false}});
+        hook(dir.path(), "claude", event).to_string()
+    };
+    assert!(!show().contains(" repeat: identical"));
+    assert!(show().contains(" repeat: identical"));
+    let sessions = dir.path().join("config/sessions");
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o500)).unwrap();
+    let compact = json!({"hook_event_name":"SessionStart","session_id":"s","source":"compact"});
+    hook(dir.path(), "claude", compact);
+    let after = show();
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(after.contains("repeat=800 finished job"), "{after}");
+}
+
 #[test]
 fn claude_replacement_preserves_envelope_and_small_outputs() {
     let dir = tempfile::tempdir().unwrap();

@@ -197,10 +197,11 @@ fn specific(word: &str) -> bool {
         || code
 }
 
-/// The terms of a prompt an output line is likely to contain, in order of
-/// first appearance: quoted text, paths and file names, identifiers in
+/// The terms of a prompt an output line is likely to contain, in the order each
+/// was last written: quoted text, paths and file names, identifiers in
 /// snake_case or CamelCase and error codes. Deterministic and literal; 3 to
-/// 64 bytes each, at most `MAX_ANCHORS`. A bare number (a line, a count, a
+/// 64 bytes each, the last `MAX_ANCHORS` of them: what is asked often follows
+/// what was pasted. A bare number (a line, a count, a
 /// year) and a tool call id (`toolu_...`) match lines by accident, and a
 /// prompt the host generates (`<task-notification>`) names no task: none of
 /// them is a term.
@@ -223,15 +224,15 @@ pub fn prompt_anchors(prompt: &str) -> Vec<String> {
                 None => continue,
             }
         };
-        if !incidental(term)
-            && ANCHOR_BYTES.contains(&term.len())
-            && !terms.iter().any(|t| t == term)
-        {
-            terms.push(term.to_owned());
+        if incidental(term) || !ANCHOR_BYTES.contains(&term.len()) {
+            continue;
         }
-        if terms.len() == MAX_ANCHORS {
-            break;
+        if let Some(at) = terms.iter().position(|t| t == term) {
+            terms.remove(at);
+        } else if terms.len() == MAX_ANCHORS {
+            terms.remove(0);
         }
+        terms.push(term.to_owned());
     }
     terms
 }
@@ -510,6 +511,29 @@ fn settle(own: Option<(&str, &Change)>) -> Result<Option<Outcome>> {
     Ok(outcome)
 }
 
+/// Whether the hooks can still change what they remember. Where they cannot, a
+/// compaction left no trace, and what the state calls shown may be gone.
+pub fn writable() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = folder()
+            .ok()
+            .and_then(|f| std::ffi::CString::new(f.as_os_str().as_bytes()).ok());
+        // SAFETY: a valid C string, only read.
+        path.is_some_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+/// Drop the state of a context, best effort.
+pub fn forget(key: &str) {
+    if let Ok(folder) = folder() {
+        let _ = fs::remove_file(folder.join(key));
+    }
+}
+
 /// The full key of the one context whose key starts with `prefix` (at least
 /// `PREFIX` hex characters), or None.
 pub fn find(prefix: &str) -> Option<String> {
@@ -564,7 +588,11 @@ mod tests {
         );
         assert!(prompt_anchors("ok, do it now please").is_empty());
         let many: String = (0..100).map(|i| format!("term_{i} ")).collect();
-        assert_eq!(prompt_anchors(&many).len(), MAX_ANCHORS);
+        let kept = prompt_anchors(&(many + "term_70"));
+        assert_eq!(kept.len(), MAX_ANCHORS);
+        // The newest, one written again included.
+        assert_eq!(kept[0], "term_68");
+        assert_eq!(kept[MAX_ANCHORS - 2..], ["term_99", "term_70"]);
         let long = format!("\"{}\"", "x".repeat(65));
         assert!(prompt_anchors(&long).is_empty()); // Numbers and tool call ids match by accident; a host notification
         // is no task.
