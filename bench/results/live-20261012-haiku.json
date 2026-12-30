@@ -469,7 +469,7 @@
       "input_total": 76798,
       "exit_code": 0,
       "seconds": 9.2,
-      "correct": true,
+      "correct": false,
       "scopelet_events": 1,
       "round": 1
     },
@@ -947,7 +947,7 @@
       },
       "v4": {
         "runs": 3,
-        "correct": 3,
+        "correct": 2,
         "with_usage": 3,
         "median_input_total": 78604,
         "median_input_tokens": 8,
@@ -1035,7 +1035,7 @@
       },
       "v4": {
         "runs": 12,
-        "correct": 12,
+        "correct": 11,
         "with_usage": 12,
         "median_input_total": 60889.0,
         "median_input_tokens": 6.0,

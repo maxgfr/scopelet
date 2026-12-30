@@ -168,7 +168,10 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(live.check({'type': 'answer_contains', 'expected': 'src/auth.py'}, 'src/auth.py:42', Path('.')))
         self.assertFalse(live.check({'type': 'answer_contains', 'expected': 'src/auth.py'}, None, Path('.')))
         self.assertTrue(live.check({'type': 'answer_number', 'expected': 37}, 'There are 37.', Path('.')))
-        self.assertFalse(live.check({'type': 'answer_number', 'expected': 37}, '370', Path('.')))
+        for answer in ('370', '1,037', '37.5', '3.37', '/T/qx37sdm/repo', 'run-37', None):
+            self.assertFalse(live.check({'type': 'answer_number', 'expected': 37}, answer, Path('.')), answer)
+        for answer in ('37', '**37**', '37 of them', '`37`,', '(37)'):
+            self.assertTrue(live.check({'type': 'answer_number', 'expected': 37}, answer, Path('.')), answer)
         near = {'type': 'answer_contains', 'expected': 'src/a.rs:8', 'forbidden': ['src/b.rs']}
         self.assertTrue(live.check(near, 'src/a.rs:8', Path('.')))
         self.assertFalse(live.check(near, 'src/a.rs:8 or src/b.rs:8', Path('.')))
@@ -179,6 +182,14 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(live.check(first, explained, Path('.')))
         self.assertFalse(live.check(near, explained, Path('.')))
         self.assertFalse(live.check(first, 'src/b.rs:8\nnot src/a.rs:8', Path('.')))
+
+    def test_committed_reports_grade_their_numbers_as_the_check_does(self):
+        # One answer that gave up named a directory holding `41`, and counted.
+        spec = live.load_tasks()['count_failures']['check']
+        for path in (Path(live.__file__).parent / 'results').glob('live-*.json'):
+            for record in json.loads(path.read_text())['records']:
+                if record['task'] == 'count_failures':
+                    self.assertEqual(live.check(spec, record['answer'], Path('.')), record['correct'], path.name)
 
     def test_the_fixed_test_must_pass_with_its_tests_untouched(self):
         spec = live.load_tasks()['fix_test']['check']

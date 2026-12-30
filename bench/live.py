@@ -575,7 +575,10 @@ def check(spec, answer, workdir, task=None):
         return (bool(answer) and spec['expected'] in answer
                 and not any(wrong in answer for wrong in spec.get('forbidden', [])))
     if kind == 'answer_number':
-        return bool(answer) and str(spec['expected']) in re.findall(r'\d+', answer)
+        # A number of its own: digits inside a path, a name or a longer number
+        # answer nothing.
+        numbers = re.findall(r'(?<![\w./,-])\d+(?![\w/-]|[.,]\d)', answer or '')
+        return str(spec['expected']) in numbers
     if kind == 'tests_pass':
         with tempfile.TemporaryDirectory() as temp:
             reference = Path(temp) / 'reference'

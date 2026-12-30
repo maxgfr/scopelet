@@ -436,7 +436,9 @@ version and v5's parts were still selectable; their arms name those versions.
 
 `results/live-20261012-haiku.json` (Claude Code 2.1.296, Haiku, the first
 four tasks, three paired rounds, 36 sessions) compared Scopelet off, 0.7.2's
-compact-v3 and compact-v4: every task was done correctly in every arm, and no
+compact-v3 and compact-v4: every task was done correctly but one, a
+compact-v4 session that gave up on `count_failures` (11 of 12; the report first
+counted it as a success, for a `41` in the path of a temporary directory), and no
 session saving rose above run-to-run noise. One extra turn cost about 20,000
 input tokens, the fixed context of a session about 37,000, and the paired
 median ratio of v4 to off was 1.01 (from 0.50 to 1.53).
