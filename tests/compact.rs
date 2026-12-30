@@ -4138,3 +4138,74 @@ fn a_file_whose_matches_are_all_shown_counts_none_as_missing() {
     assert!(text.contains(" file=a.rs\n"), "{text}");
     assert!(!text.contains("more="), "{text}");
 }
+
+/// Colours are the runner's, not part of what it reports.
+#[test]
+fn coloured_test_output_is_summarized_like_plain_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise: String = (0..300)
+        .map(|i| {
+            format!(
+                "worker {} took job {}\n",
+                letters(i * 31),
+                letters(i * 57 + 9)
+            )
+        })
+        .collect();
+    let pytest = |red: &str, off: &str| {
+        let tests = ["bad", "worse"];
+        let blocks: String = tests
+            .iter()
+            .map(|t| {
+                format!(
+                    "{red}______ {t} ______{off}\n\n    def {t}():\n{red}>       assert 1 == 2{off}\n{red}E       assert 1 == 2{off}\n\n{red}tests/a.py{off}:3: AssertionError\n"
+                )
+            })
+            .collect();
+        let summary: String = tests
+            .iter()
+            .map(|t| format!("{red}FAILED{off} tests/a.py::{t} - assert 1 == 2\n"))
+            .collect();
+        format!(
+            "===== test session starts =====\n{noise}======= FAILURES =======\n{blocks}=== short test summary info ===\n{summary}{red}===== {red}2 failed{off}, 120 passed{red} in 0.10s{off}{red} ====={off}\n"
+        )
+    };
+    let cargo = |green: &str, off: &str| -> String {
+        (0..3)
+            .map(|_| format!("running 90 tests\n{noise}\ntest result: {green}ok{off}. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"))
+            .collect()
+    };
+    for (plain, coloured, expected) in [
+        (
+            pytest("", ""),
+            pytest("\x1b[31m", "\x1b[0m"),
+            "failed=2: tests/a.py::bad (tests/a.py:3), tests/a.py::worse (tests/a.py:3)",
+        ),
+        (
+            cargo("", ""),
+            cargo("\x1b[32m", "\x1b[0m"),
+            "totals runs=3 passed=270 failed=0 ignored=0",
+        ),
+    ] {
+        for raw in [plain, coloured] {
+            let text = anchored(dir.path(), &raw, Some(Profile::Tests), &[]);
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+    }
+}
+
+/// A title sequence without its end stops at the next sequence, as terminals
+/// do: the text after it was printed, and is shown.
+#[test]
+fn an_unfinished_title_sequence_does_not_hide_the_text_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw: String = (0..400)
+        .map(|i| format!("{} {}\n", letters(i * 31), letters(i * 57 + 9)))
+        .collect();
+    raw.push_str("\x1b]0;title\x1b[31merror: disk full\x1b[0m\n");
+    raw.push_str("\x1b]0;one\x1b\\two \x1b]0;three\x07four\ndone\n");
+    let text = anchored(dir.path(), &raw, None, &[]);
+    assert!(text.contains(" error: disk full\n"), "{text}");
+    assert!(text.contains(" two four\n"), "{text}");
+    assert!(!text.contains("title"), "{text}");
+}

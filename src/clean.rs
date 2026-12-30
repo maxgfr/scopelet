@@ -129,8 +129,10 @@ pub(crate) fn without_escapes(text: &str) -> String {
                         i += 1;
                         break;
                     }
-                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
-                        i += 2;
+                    // Its own end, or the next sequence: one left open hides
+                    // nothing that comes after another began.
+                    if bytes[i] == 0x1b {
+                        i += 2 * usize::from(bytes.get(i + 1) == Some(&b'\\'));
                         break;
                     }
                     i += 1;

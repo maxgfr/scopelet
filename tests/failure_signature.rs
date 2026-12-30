@@ -119,3 +119,18 @@ fn a_signature_ignores_timings_and_follows_what_failed() {
         first.0
     );
 }
+
+/// The same with the colours a runner prints when it is told to.
+#[test]
+fn a_coloured_passing_run_that_prints_errors_has_no_signature() {
+    let (green, off) = ("\x1b[32m", "\x1b[0m");
+    let pytest = format!(
+        "\x1b[1m===== test session starts ====={off}\nTypeError: logged\n{green}===== {green}\x1b[1m4 passed{off}{green} in 0.31s{off}{green} ====={off}\n"
+    );
+    let cargo = format!(
+        "running 1 test\ntest tests::a ... {green}ok{off}\nTypeError: logged\n\ntest result: {green}ok{off}. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s\n"
+    );
+    for output in [pytest, cargo] {
+        assert_eq!(failure_signature(&output), None, "{output}");
+    }
+}

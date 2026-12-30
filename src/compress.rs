@@ -3264,7 +3264,8 @@ impl Report {
 /// test binaries, files or packages (every crate has a `tests::it_works`):
 /// a count that merges them says fewer tests fail than do.
 fn failures(text: &str) -> Report {
-    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let views: Vec<_> = plain_lines(text).collect();
+    let lines: Vec<&str> = views.iter().map(|l| l.trim_end_matches('\r')).collect();
     let mut report = Report::default();
     cargo_failures(&lines, &mut report);
     pytest_failures(&lines, &mut report);
@@ -3272,6 +3273,16 @@ fn failures(text: &str) -> Report {
     vitest_failures(&lines, &mut report);
     go_failures(&lines, &mut report);
     report
+}
+
+/// The lines of a runner's output, without the colours it was told to print:
+/// `FAILED` or `ok` between two of them is what the line says all the same.
+fn plain_lines(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let coloured = memchr::memchr(0x1b, text.as_bytes()).is_some();
+    text.lines().map(move |line| match coloured {
+        true => clean::line_view(line),
+        false => Cow::Borrowed(line),
+    })
 }
 
 /// The number in front of `word` in a runner's totals (`2 failed, 3 passed`).
@@ -4005,7 +4016,7 @@ const TOTALS_SOURCE: &str = "(every test result line, omitted ones included)";
 fn totals_line(text: &str) -> Option<String> {
     let mut sums = [0u64; 3];
     let mut runs = 0usize;
-    for line in text.lines() {
+    for line in plain_lines(text) {
         if let Some(result) = CARGO_RESULT.captures(line.trim_end_matches('\r')) {
             runs += 1;
             for (sum, k) in sums.iter_mut().zip(1..) {
