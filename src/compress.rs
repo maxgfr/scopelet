@@ -3366,9 +3366,16 @@ fn cargo_failures(lines: &[&str], report: &mut Report) {
                     at.entry(name).or_insert(line);
                 }
             }
+            // A block is searched once, however often its name is listed.
+            let mut places: HashMap<&str, Option<String>> = HashMap::default();
+            for &name in &listed {
+                places
+                    .entry(name)
+                    .or_insert_with(|| at.get(name).and_then(|&block| location(name, block)));
+            }
             let failure = |name: &str| Failure {
                 name: name.to_owned(),
-                location: at.get(name).and_then(|&block| location(name, block)),
+                location: places[name].clone(),
             };
             listed
                 .into_iter()

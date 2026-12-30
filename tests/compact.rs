@@ -4209,3 +4209,18 @@ fn an_unfinished_title_sequence_does_not_hide_the_text_after_it() {
     assert!(text.contains(" two four\n"), "{text}");
     assert!(!text.contains("title"), "{text}");
 }
+
+/// Each name of a failure list searched its block again: 0.1 MB took seconds.
+#[test]
+fn a_failure_list_that_repeats_a_name_is_read_once() {
+    let n = 20_000;
+    let raw = format!(
+        "running 1 test\nfailures:\n\n---- a stdout ----\n{}failures:\n{}\ntest result: FAILED. 0 passed; {n} failed; 0 ignored; 0 measured\n",
+        "x\n".repeat(n),
+        "    a\n".repeat(n)
+    );
+    let started = std::time::Instant::now();
+    compress::failure_signature(&raw);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+}
