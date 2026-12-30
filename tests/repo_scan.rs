@@ -337,3 +337,97 @@ fn include_globs_do_not_admit_hidden_or_ignored_files() {
     );
     assert!(sources(&["--include", ".env"]).is_empty());
 }
+
+/// `!.env.example` tells git to track a hidden file. It is no less hidden.
+#[test]
+fn a_hidden_file_an_ignore_rule_takes_back_stays_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".hidden-root");
+    std::fs::create_dir_all(root.join(".config")).unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        ".env*\n!.env.example\n!.config/\n*.log\n!kept.log\n",
+    )
+    .unwrap();
+    for name in [
+        ".env.example",
+        ".config/a.txt",
+        "a.txt",
+        "kept.log",
+        "x.log",
+    ] {
+        std::fs::write(root.join(name), "needle\n").unwrap();
+    }
+    let found = |include: &[&str]| -> Vec<String> {
+        let args = ["query", "--find", "needle", "--repo"];
+        let args = [&args[..], &[root.to_str().unwrap()], include].concat();
+        let view = ok(cli(&dir.path().join("cache"), "1", &args, None));
+        let records = view["records"].as_array().unwrap().iter();
+        records
+            .map(|r| r["source"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(found(&[]), ["a.txt", "kept.log"]);
+    assert_eq!(found(&["--include", "**"]), ["a.txt", "kept.log"]);
+    assert!(found(&["--include", ".env*"]).is_empty());
+}
+
+/// A glob that begins with `#` is no comment, and an empty one is refused:
+/// either once selected every file.
+#[test]
+fn an_include_glob_never_selects_what_it_does_not_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["#server.py#", "server.py"] {
+        std::fs::write(root.join(name), "needle\n").unwrap();
+    }
+    let query = |include: &str| {
+        let root = root.to_str().unwrap();
+        let args = ["query", "--repo", root, "--include", include];
+        cli(&dir.path().join("cache"), "1", &args, None)
+    };
+    for include in ["#*.py#", "\\#*.py#"] {
+        let view = ok(query(include));
+        assert_eq!(view["total_records"], 1, "{include}: {view}");
+        assert_eq!(view["records"][0]["source"], "#server.py#");
+    }
+    assert!(!query(" ").status.success());
+}
+
+/// A file that changed since the scan is counted once, however often the
+/// artifact is queried again.
+#[test]
+fn a_changed_file_is_counted_once_over_several_reuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+    std::fs::write(root.join("b.txt"), "hay\n").unwrap();
+    let cache = dir.path().join("cache");
+    let args = [
+        "query",
+        "--find",
+        "needle",
+        "--repo",
+        root.to_str().unwrap(),
+    ];
+    let mut view = ok(cli(&cache, "1", &args, None));
+    std::fs::write(root.join("b.txt"), "more hay\n").unwrap();
+    for round in 0..3 {
+        let spec =
+            json!({"version":1,"source":{"type":"artifact","id":view["artifact"]},"operations":[]});
+        view = ok(cli(
+            &cache,
+            "1",
+            &["query", "--spec", "-"],
+            Some(&spec.to_string()),
+        ));
+        let id = view["artifact"].as_str().unwrap();
+        let manifest = ok(cli(&cache, "1", &["expand", id, "--manifest"], None));
+        assert_eq!(manifest["skipped"]["changed_since_scan"], 1, "{round}");
+        let notes = manifest["notes"].as_array().unwrap().iter();
+        let said = notes.filter(|n| n.as_str().unwrap().contains("changed since the scan"));
+        assert_eq!(said.count(), 1, "{round}: {manifest}");
+    }
+}

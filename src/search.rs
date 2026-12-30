@@ -117,19 +117,23 @@ impl Search {
             let text = std::mem::take(&mut r.text);
             let lines: Vec<_> = text.split_inclusive('\n').collect();
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            let matched = self.matched(&text, &lines);
-            for (i, line) in lines.iter().enumerate() {
-                if matched[i]
-                    || shown && self.line(&crate::clean::without_escapes(line))
-                    || rewritten && self.line(&crate::compress::shown_line(line).0)
-                {
-                    let start = i.saturating_sub(self.context);
-                    let end = (i + self.context + 1).min(lines.len());
-                    if let Some(last) = spans.last_mut().filter(|last| start <= last.1) {
-                        last.1 = last.1.max(end);
-                    } else {
-                        spans.push((start, end));
-                    }
+            let mut matched = vec![false; lines.len()];
+            self.mark(&text, &mut matched);
+            if shown {
+                let view = rewrite(&lines, |line| crate::clean::without_escapes(line).into());
+                self.mark(&view, &mut matched);
+            }
+            if rewritten {
+                let view = rewrite(&lines, |line| crate::compress::shown_line(line).0);
+                self.mark(&view, &mut matched);
+            }
+            for i in (0..lines.len()).filter(|&i| matched[i]) {
+                let start = i.saturating_sub(self.context);
+                let end = (i + self.context + 1).min(lines.len());
+                if let Some(last) = spans.last_mut().filter(|last| start <= last.1) {
+                    last.1 = last.1.max(end);
+                } else {
+                    spans.push((start, end));
                 }
             }
             if spans.is_empty() {
@@ -144,41 +148,57 @@ impl Search {
         }
         out
     }
-    /// Which `lines` of `text` hold a match, or part of one. Matches are found in
-    /// the whole text, where `\A` is its beginning only and blank lines can be
-    /// matched together; a line one of them ends in is searched on its own.
-    fn matched(&self, text: &str, lines: &[&str]) -> Vec<bool> {
-        let mut matched = vec![false; lines.len()];
+    /// Mark the lines of `text` that hold a match, or part of one. Matches are
+    /// found in the whole text, where `\A` is its beginning only and blank lines
+    /// can be matched together.
+    fn mark(&self, text: &str, matched: &mut [bool]) {
+        let ends: Vec<usize> = memchr::memchr_iter(b'\n', text.as_bytes())
+            .map(|end| end + 1)
+            .chain((!text.ends_with('\n')).then_some(text.len()))
+            .collect();
         for pattern in &self.patterns {
-            // The line looked at, where it starts and where the search resumes.
-            let (mut line, mut start, mut at) = (0, 0, 0);
-            while let Some(m) = pattern.find_at(text, at) {
-                while line < lines.len() && start + lines[line].len() <= m.start() {
-                    start += lines[line].len();
+            // Matches in one line each say no more than the first of a line.
+            let alone = !pattern.find_iter(text).any(|m| m.as_str().contains('\n'));
+            // The line looked at and where the search resumes.
+            let (mut line, mut at) = (0, 0);
+            while let Some(m) = (at <= text.len())
+                .then(|| pattern.find_at(text, at))
+                .flatten()
+            {
+                while line < ends.len() && ends[line] <= m.start() {
                     line += 1;
                 }
-                if line == lines.len() {
+                if line == ends.len() {
                     break;
                 }
+                let next = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
                 if m.is_empty() && !has_room(text, m.start()) {
                     // Between `\r` and `\n`: the next line may still match.
-                    at = m.start() + 1;
+                    at = next;
                     continue;
                 }
-                let (mut last, mut end) = (line, start + lines[line].len());
-                matched[last] = true;
-                while end < m.end() {
-                    last += 1;
-                    end += lines[last].len();
-                    matched[last] = true;
+                matched[line] = true;
+                while ends[line] < m.end() {
+                    line += 1;
+                    matched[line] = true;
                 }
-                at = start + lines[line].len();
+                // Blank lines matched together may overlap: the last of them is
+                // searched again, those before it are not.
+                let start = if line == 0 { 0 } else { ends[line - 1] };
+                at = if alone {
+                    ends[line]
+                } else if start > m.start() {
+                    start
+                } else if m.is_empty() {
+                    next
+                } else {
+                    m.end()
+                };
                 if at == text.len() {
                     break;
                 }
             }
         }
-        matched
     }
     /// The lines of a JSON original that hold a match in what a view shows of
     /// it. Only for a text without any match of its own: what a pattern finds
@@ -216,6 +236,19 @@ impl Search {
         }
         windows(record, &lines, spans)
     }
+}
+
+/// The text of `lines`, each as `view` writes it: they stay as many.
+fn rewrite<'a>(lines: &[&'a str], view: impl Fn(&'a str) -> std::borrow::Cow<'a, str>) -> String {
+    let mut text = String::with_capacity(lines.iter().map(|line| line.len()).sum());
+    for line in lines {
+        let body = line.strip_suffix('\n');
+        text.push_str(&view(body.unwrap_or(line)));
+        if body.is_some() {
+            text.push('\n');
+        }
+    }
+    text
 }
 
 /// `record` cut to each span of its lines.

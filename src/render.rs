@@ -41,7 +41,20 @@ pub fn render(
     offset: usize,
 ) -> Result<View> {
     let artifact = store.put_json(data)?;
-    paginate(data, artifact, mode, budget, offset)
+    paginate(data, artifact, mode, budget, offset, None)
+}
+
+/// The first `top` records of a dataset stored whole. The view counts them all,
+/// so the rest is omitted, never absent.
+pub fn render_top(
+    data: &Dataset,
+    store: &Store,
+    mode: Mode,
+    budget: usize,
+    top: usize,
+) -> Result<View> {
+    let artifact = store.put_json(data)?;
+    paginate(data, artifact, mode, budget, 0, Some(top))
 }
 
 /// Page a dataset already stored under `artifact`, without re-serializing and
@@ -53,8 +66,11 @@ pub fn render_stored(
     budget: usize,
     offset: usize,
 ) -> Result<View> {
-    paginate(data, artifact, mode, budget, offset)
+    paginate(data, artifact, mode, budget, offset, None)
 }
+
+const TOP: &str =
+    "--top limited this view; the artifact holds every record (page it with expand --offset).";
 
 fn paginate(
     data: &Dataset,
@@ -62,6 +78,7 @@ fn paginate(
     mode: Mode,
     budget: usize,
     offset: usize,
+    top: Option<usize>,
 ) -> Result<View> {
     ensure!(
         (512..=1024 * 1024).contains(&budget),
@@ -93,7 +110,12 @@ fn paginate(
     }
     let mut abridged = false;
     let mut encoded_size = serde_json::to_vec(&view)?.len();
-    for record in &data.records[offset..] {
+    // Kept for the notes of a page of records.
+    let reserve = 257 + top.map_or(0, |_| TOP.len() + 3);
+    let end = top.map_or(data.records.len(), |top| {
+        data.records.len().min(offset + top)
+    });
+    for record in &data.records[offset..end] {
         let shortened;
         let record = if mode == Mode::Ultra && record.value.is_none() && record.text.len() > 1024 {
             let total = record.text.split_inclusive('\n').count();
@@ -131,16 +153,15 @@ fn paginate(
         } else {
             record
         };
-        let remaining = budget.saturating_sub(encoded_size + 257);
+        let remaining = budget.saturating_sub(encoded_size + reserve);
         let Some(size) = crate::encoding::size(record, remaining) else {
-            // That reserve is for the notes of a page of records: a first one
-            // that fits with its own is shown.
+            // A first record that fits with the notes it has is shown.
             if view.records.is_empty() {
                 let alone = budget.saturating_sub(encoded_size);
                 if crate::encoding::size(record, alone).is_some() {
                     view.records.push(record.clone());
                     let whole = record.omitted_lines.is_none();
-                    let candidate = finish(view.clone(), offset, whole);
+                    let candidate = finish(view.clone(), offset, whole, top);
                     if serde_json::to_vec(&candidate)?.len() < budget {
                         return Ok(candidate);
                     }
@@ -155,7 +176,7 @@ fn paginate(
         view.records.push(record.clone());
         abridged |= view.records.last().unwrap().omitted_lines.is_some();
     }
-    let view = finish(view, offset, !abridged);
+    let view = finish(view, offset, !abridged, top);
     ensure!(
         serde_json::to_vec(&view)?.len() < budget,
         "metadata exceeds output budget; increase max_bytes"
@@ -164,8 +185,9 @@ fn paginate(
 }
 
 /// The counts and notes of a view whose records are chosen; `whole` when none
-/// of them is abridged.
-fn finish(mut view: View, offset: usize, whole: bool) -> View {
+/// of them is abridged. A view of the `top` first that shows them says so, and
+/// not that it is a part of what was asked.
+fn finish(mut view: View, offset: usize, whole: bool, top: Option<usize>) -> View {
     view.shown_records = view.records.len();
     view.omitted_records = view.total_records - view.shown_records;
     view.next_offset =
@@ -181,8 +203,11 @@ fn finish(mut view: View, offset: usize, whole: bool) -> View {
         );
     }
     view.display_complete = offset == 0 && view.shown_records == view.total_records && whole;
-    if !view.display_complete {
+    if !view.display_complete && !(whole && top == Some(view.shown_records)) {
         view.notes.push("Partial view. Expand the artifact to page records, or its blob references for exact source bytes.".into());
+    }
+    if top.is_some() {
+        view.notes.push(TOP.into());
     }
     view
 }

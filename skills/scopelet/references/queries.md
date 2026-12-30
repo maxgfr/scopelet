@@ -127,7 +127,7 @@ the budget when the list is cut. `--raw` deliberately
 removes the output limit and should be redirected to disk for large originals.
 
 A new query can use `{"type":"artifact","id":"artifact:HASH"}` to operate on
-the full saved result. This checks local source hashes; changed/deleted sources
+the full saved result, or `"last"`, whose run the view then names. This checks local source hashes; changed/deleted sources
 require a fresh query. A repository scan stores originals only for files that
 matched: reusing it requires those files unchanged (other changed files are
 counted in `skipped.changed_since_scan`), and `expand --find` reads an
@@ -180,7 +180,7 @@ count. For a different order use a spec. `--group` lists the largest groups
 first (a spec's group keeps key order unless `"order":"count"`); `--top N`
 shows the first N records of a JSON view while the artifact keeps them all.
 `--include`/`--exclude` are repository globs (an include never admits a hidden
-or ignored file); `--regex` and `--ignore-case`
+or ignored file, even one an ignore file takes back; read it with `--file`); `--regex` and `--ignore-case`
 modify `--find`. Flags that would be ignored fail instead: `--format` without
 `--file`, `--context`/`--regex`/`--ignore-case` without `--find`, and `--mode`
 or `--top` with `--output compact`. `--equals` is a JSON literal: strings need JSON

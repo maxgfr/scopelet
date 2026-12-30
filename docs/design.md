@@ -16,7 +16,11 @@ Source loading owns scope and freshness. A dataset carries full records,
 snapshots, the number of examined files/streams and observed skip counts.
 Filesystem ignores define the search domain; ignored descendants are not
 enumerated and their count is not guessed. An include glob picks files inside
-that domain and never widens it to a hidden or ignored one. Read failures and resource caps make
+that domain and never widens it to a hidden or ignored one: a name that starts
+with `.` stays out below the root, even when an ignore file takes it back
+(`!.env.example`), which concerns what Git tracks. A glob is literal where an
+ignore file would read a comment (`#notes/**`), and an empty one is refused,
+since it would pick every file. Read failures and resource caps make
 the scan incomplete. A repository is enumerated in path order from metadata,
 and the file and byte caps apply in that order; files are then read, checked,
 hashed and searched on up to eight worker threads (`SCOPELET_WORKERS` sets the
@@ -63,8 +67,9 @@ new query source checks recorded local source hashes first. A changed or
 deleted local source fails that query, while its old blob remains recoverable.
 When every record was read straight from a local file (a repository scan),
 only those files must be unchanged; another scanned file that changed is
-counted in `skipped.changed_since_scan` with a note. Computed records and
-extractions depend on every source, which must all be unchanged. Recovery
+counted anew in `skipped.changed_since_scan` with a note. Computed records and
+extractions depend on every source, which must all be unchanged, and so does an
+extraction that found nothing: "none" is stale once its document changed. Recovery
 search reads an original that was not stored from its local file while that
 file still has the recorded hash; otherwise it counts
 `skipped.snapshot_not_retained` and marks the search incomplete.
@@ -388,7 +393,9 @@ named by its own ID where several work at once. When the conversation is unknown
 Since that one may be a parallel session's, every answer about `last` starts its
 `notes` (stderr with `--raw`) with the run it read, its program and age, and
 whether it is of this session: an empty search of another run never looks like a
-complete answer about this one. A blob is paged by lines: when the requested lines do not fit,
+complete answer about this one. A query whose source is `last` resolves it once
+and says the same: first in the `notes` of its JSON view, on a line above a
+compact one, within the budget. A blob is paged by lines: when the requested lines do not fit,
 the view holds the first lines that do and `next_start`; only a single line
 larger than the budget remains a `blocked_record`. `--offset` pages records
 and conflicts with a line range instead of being ignored. Marking an item as

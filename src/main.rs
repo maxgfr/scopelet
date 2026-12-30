@@ -405,35 +405,23 @@ fn manifest_view(data: &Dataset, max_bytes: usize, schema: u32) -> Result<serde_
     Ok(value)
 }
 
-/// The first `top` records of a stored dataset. The artifact keeps them all;
-/// the view counts them all, so the rest is omitted, never absent.
-fn top_view(
-    data: &Dataset,
-    store: &Store,
-    mode: Mode,
+/// What prints a view behind the note `last` calls for, and the bytes the note
+/// leaves the view of `budget`.
+fn noted(
+    note: Option<String>,
     budget: usize,
-    top: usize,
-) -> Result<render::View> {
-    const NOTE: &str =
-        "--top limited this view; the artifact holds every record (page it with expand --offset).";
-    let artifact = store.put_json(data)?;
-    // Field by field: a clone would copy every record to show a few.
-    let shown = Dataset {
-        schema_version: data.schema_version,
-        scan_complete: data.scan_complete,
-        examined: data.examined,
-        skipped: data.skipped.clone(),
-        notes: data.notes.clone(),
-        snapshots: data.snapshots.clone(),
-        records: data.records[..top].to_vec(),
+) -> Result<(usize, impl Fn(render::View) -> Result<()>)> {
+    let room = match &note {
+        Some(note) => budget - serde_json::to_vec(note)?.len() - 16,
+        None => budget,
     };
-    // Leave room for the note and the larger counts patched in below.
-    let mut view = render::render_stored(&shown, artifact, mode, budget - NOTE.len() - 64, 0)?;
-    view.total_records = data.records.len();
-    view.omitted_records = view.total_records - view.shown_records;
-    view.next_offset = (view.blocked_record.is_none()).then_some(view.shown_records);
-    view.stop_early(NOTE);
-    Ok(view)
+    let show = move |mut view: render::View| {
+        if let Some(note) = &note {
+            view.notes.insert(0, note.clone());
+        }
+        print(&view)
+    };
+    Ok((room, show))
 }
 
 fn execute(cli: Cli) -> Result<i32> {
@@ -729,26 +717,38 @@ fn execute(cli: Cli) -> Result<i32> {
                 request.max_bytes = max_bytes;
             }
             pipeline::validate(&request)?;
+            // Parallel sessions share a cache: an answer about `last` says
+            // which run it read, inside the byte budget of the view.
+            let mut note = None;
+            if let Source::Artifact { id } = &mut request.source
+                && id.trim() == "last"
+            {
+                let last = store.last()?;
+                *id = last.run.artifact.clone();
+                note = Some(last.note());
+            }
             let data = scopelet::query::execute(&request, &store, cancel.clone())?;
             if matches!(output, Output::Compact) {
-                let text = compress::compact(
-                    &data,
-                    &store,
-                    request.max_bytes.unwrap_or(compress::DEFAULT_BUDGET),
-                )?;
-                emit(text.as_bytes(), false)?;
+                let prefix = note.map(|note| note + "\n").unwrap_or_default();
+                let budget = request.max_bytes.unwrap_or(compress::DEFAULT_BUDGET);
+                let text = compress::compact(&data, &store, budget - prefix.len())?;
+                emit(format!("{prefix}{text}").as_bytes(), false)?;
                 return Ok(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     130
                 } else {
                     0
                 });
             }
-            let budget = request.max_bytes.unwrap_or(request.mode.budget());
+            let (budget, show) = noted(note, request.max_bytes.unwrap_or(request.mode.budget()))?;
             match top {
-                Some(top) if top < data.records.len() => {
-                    print(&top_view(&data, &store, request.mode, budget, top)?)?
-                }
-                _ => print(&render::render(&data, &store, request.mode, budget, 0)?)?,
+                Some(top) if top < data.records.len() => show(render::render_top(
+                    &data,
+                    &store,
+                    request.mode,
+                    budget,
+                    top,
+                )?)?,
+                _ => show(render::render(&data, &store, request.mode, budget, 0)?)?,
             }
         }
         Cmd::Run {
@@ -910,16 +910,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 offset == 0 || !find.is_empty() || !(raw || manifest || id.starts_with("blob:")),
                 "--offset pages the records of an artifact or of a search; page a blob by lines with --start and --end"
             );
-            let max_bytes = match &note {
-                Some(note) => max_bytes - serde_json::to_vec(note)?.len() - 16,
-                None => max_bytes,
-            };
-            let show = |mut view: render::View| {
-                if let Some(note) = &note {
-                    view.notes.insert(0, note.clone());
-                }
-                print(&view)
-            };
+            let (max_bytes, show) = noted(note.clone(), max_bytes)?;
             let how = if !find.is_empty() {
                 "find"
             } else if raw {

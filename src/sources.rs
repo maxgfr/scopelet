@@ -34,7 +34,11 @@ pub(crate) fn load_search(
             let mut included = OverrideBuilder::new(&root);
             for glob in include {
                 ensure!(!glob.starts_with('!'), "include globs cannot start with !");
-                included.add(glob)?;
+                // A blank line or a comment of an ignore file picks nothing,
+                // and no glob at all would pick every file.
+                ensure!(!glob.trim().is_empty(), "include globs cannot be empty");
+                let comment = if glob.starts_with('#') { "\\" } else { "" };
+                included.add(&format!("{comment}{glob}"))?;
             }
             let included = included.build()?;
             let mut overrides = OverrideBuilder::new(&root);
@@ -46,6 +50,11 @@ pub(crate) fn load_search(
             walk.overrides(overrides.build()?)
                 .require_git(false)
                 .follow_links(false)
+                // Said by name: an ignore file that takes a hidden one back
+                // (`!.env.example`) tells git to track it, not a scan to read it.
+                .filter_entry(|entry| {
+                    entry.depth() == 0 || !entry.file_name().as_encoded_bytes().starts_with(b".")
+                })
                 .sort_by_file_path(|a, b| a.cmp(b));
             data.notes.push("Scope excludes hidden, ignored and binary files; symlinks are not followed. Counts describe this scope, not every file on disk.".into());
             // Enumerate in path order from metadata alone; the caps apply in
@@ -163,8 +172,10 @@ pub(crate) fn load_search(
                     .map(|s| s.blob.as_str())
                     .collect();
                 // So does an empty answer about one file, whose snapshot is
-                // named by its path: "none" is stale once the file changed.
-                let one_file = |s: &Snapshot| s.local_path.as_ref() == Some(&s.source);
+                // named by its path, or about the text extracted from one, which
+                // is no local file: "none" is stale once the file changed.
+                let one_file =
+                    |s: &Snapshot| s.local_path.as_ref().is_none_or(|path| *path == s.source);
                 let strict = !data
                     .records
                     .iter()
@@ -185,11 +196,14 @@ pub(crate) fn load_search(
                         changed += 1;
                     }
                 }
-                for _ in 0..changed {
-                    data.skip("changed_since_scan");
-                }
+                // Counted anew: the artifact may come from a reuse that already
+                // said so of the same files.
+                const CHANGED: &str = "Some scanned files without a matching record changed since the scan; re-run the source query to include them.";
+                data.skipped.remove("changed_since_scan");
+                data.notes.retain(|note| note != CHANGED);
                 if changed > 0 {
-                    data.notes.push("Some scanned files without a matching record changed since the scan; re-run the source query to include them.".into());
+                    data.skipped.insert("changed_since_scan".into(), changed);
+                    data.notes.push(CHANGED.into());
                 }
             } else {
                 ingest(&mut data, store, id, store.get(id)?, None, Format::Text)?;

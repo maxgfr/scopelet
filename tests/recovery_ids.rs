@@ -431,6 +431,22 @@ fn last_belongs_to_the_session_that_asks() {
         assert!(note.contains(says) && note.contains("`ninja`"), "{note}");
         assert!(serde_json::to_vec(&found).unwrap().len() <= 1024, "{found}");
     }
+    // So is a query that reads it, in either output.
+    let spec = r#"{"version":1,"source":{"type":"artifact","id":"last"},"operations":[{"op":"search","patterns":["alpha marker"]}],"max_bytes":1024}"#;
+    for output in ["json", "compact"] {
+        let answer = scopelet(
+            Some(("CLAUDE_CODE_SESSION_ID", "s-3")),
+            &["query", "--spec", "-", "--output", output],
+        )
+        .write_stdin(spec)
+        .output()
+        .unwrap();
+        let answer = String::from_utf8(answer.stdout).unwrap();
+        assert!(answer.len() <= 1024, "{answer}");
+        assert!(answer.contains("last = "), "{output}: {answer}");
+        assert!(answer.contains("NOT of this session"), "{output}: {answer}");
+        assert!(answer.contains("`ninja`"), "{output}: {answer}");
+    }
     let raw = scopelet(None, &["expand", "last", "--raw"])
         .output()
         .unwrap();

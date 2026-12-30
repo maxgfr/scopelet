@@ -301,6 +301,30 @@ fn extracted_local_document_artifact_rejects_changed_original() {
     );
 }
 
+/// That the text of a document held nothing is no longer known once the document
+/// changed, however its path was written.
+#[test]
+fn an_empty_answer_about_a_document_is_not_reused_once_it_changed() {
+    let f = Fixture::new();
+    fs::write(f.root.join("terms.html"), "<p>no such word</p>").unwrap();
+    f.adapter("webindex", &json!({"text":"no such word"}).to_string());
+    let spec = json!({"version":1,"source":{"type":"document","path":"terms.html"},
+        "operations":[{"op":"search","patterns":["refund"]}]});
+    let output = f
+        .cli()
+        .current_dir(&f.root)
+        .args(["query", "--spec", "-"])
+        .write_stdin(spec.to_string())
+        .output()
+        .unwrap();
+    let view = success(output);
+    assert_eq!(view["total_records"], 0);
+    let again = json!({"type":"artifact","id":view["artifact"]});
+    success(f.query(again.clone()));
+    fs::write(f.root.join("terms.html"), "<p>refund policy</p>").unwrap();
+    rejected(f.query(again), "source changed");
+}
+
 /// A document artifact holds the document's own bytes beside the text
 /// extracted from it, under one label. Searching it covers the text and
 /// counts the original it cannot read as text; it once failed on the first

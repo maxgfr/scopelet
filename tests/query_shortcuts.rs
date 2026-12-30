@@ -437,6 +437,8 @@ fn a_regex_finds_the_lines_it_matches_in_the_whole_text() {
                 pattern,
                 "--context",
                 "0",
+                "--max-bytes",
+                "1048576",
             ],
         ));
         let line = |r: &Value, key: &str| r[key].as_u64().unwrap();
@@ -455,6 +457,14 @@ fn a_regex_finds_the_lines_it_matches_in_the_whole_text() {
     assert_eq!(lines(text, "^$"), [(3, 4)]);
     assert_eq!(lines("a\r\n\r\nb\r\n", "^$"), [(2, 2)]);
     assert_eq!(lines("a\nb", "x*"), [(1, 2)]);
+    // A match that starts on the line another one ends on is found as well.
+    assert_eq!(lines("ERROR\n\nnext\n", r"ERROR|\n\n"), [(1, 2)]);
+    assert_eq!(lines("a\n\n\n\n\nb\n", r"\n\n\n"), [(1, 5)]);
+    // Blank lines matched together are not matched again from each of them.
+    let blank = "\n".repeat(200_000);
+    let started = std::time::Instant::now();
+    assert_eq!(lines(&blank, r"^\s*$"), [(1, 200_000)]);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -473,4 +483,54 @@ fn operations_without_parameters_reject_unknown_ones() {
         let output = cli(dir.path(), &["query", "--spec", spec.to_str().unwrap()]);
         assert_eq!(output.status.success(), valid, "{operation}: {output:?}");
     }
+}
+
+/// Colours change nothing to where a text begins, nor to what a match spans.
+#[test]
+fn a_coloured_text_is_searched_as_a_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = scopelet::store::Store::open(Some(dir.path().join("cache"))).unwrap();
+    let text = "ready\n\x1b[31mwarn\x1b[0ming\nready\n\n\x1b[2m\x1b[0m\nend\n";
+    let blob = store.put("blob", text.as_bytes()).unwrap();
+    let found = |pattern: &str| -> Vec<(u64, u64)> {
+        let args = ["expand", &blob, "--regex", "--context", "0", "--find"];
+        let view = ok(cli(dir.path(), &[&args[..], &[pattern]].concat()));
+        let line = |r: &Value, key: &str| r[key].as_u64().unwrap();
+        let records = view["records"].as_array().unwrap();
+        records
+            .iter()
+            .map(|r| (line(r, "start_line"), line(r, "end_line")))
+            .collect()
+    };
+    assert_eq!(found(r"\Aready"), [(1, 1)]);
+    assert_eq!(found(r"\Awarning"), []);
+    assert_eq!(found("^warning$"), [(2, 2)]);
+    assert_eq!(found(r"^\n\n"), [(4, 5)]);
+}
+
+/// The first of many records is shown whenever the answer that shows it fits.
+#[test]
+fn a_top_record_is_blocked_only_when_it_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.jsonl");
+    std::fs::write(
+        &path,
+        format!("{{\"text\":\"{}\"}}\n{{}}\n", "7".repeat(900)),
+    )
+    .unwrap();
+    let top = |budget: usize| {
+        let budget = budget.to_string();
+        let args = ["query", "--format", "jsonl", "--top", "1", "--max-bytes"];
+        let file = ["--file", path.to_str().unwrap()];
+        cli(dir.path(), &[&args[..], &[&budget], &file].concat())
+    };
+    let whole = top(8192);
+    let size = whole.stdout.len();
+    assert_eq!(ok(whole)["shown_records"], 1);
+    let exact = top(size);
+    assert_eq!(exact.stdout.len(), size);
+    assert_eq!(ok(exact)["shown_records"], 1);
+    let short = ok(top(size - 1));
+    assert_eq!(short["shown_records"], 0);
+    assert_eq!(short["blocked_record"], 0);
 }
