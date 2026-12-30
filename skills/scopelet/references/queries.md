@@ -179,7 +179,8 @@ Shortcut operations run in order: search, filter, project, unique, group,
 count. For a different order use a spec. `--group` lists the largest groups
 first (a spec's group keeps key order unless `"order":"count"`); `--top N`
 shows the first N records of a JSON view while the artifact keeps them all.
-`--include`/`--exclude` are repository globs; `--regex` and `--ignore-case`
+`--include`/`--exclude` are repository globs (an include never admits a hidden
+or ignored file); `--regex` and `--ignore-case`
 modify `--find`. Flags that would be ignored fail instead: `--format` without
 `--file`, `--context`/`--regex`/`--ignore-case` without `--find`, and `--mode`
 or `--top` with `--output compact`. `--equals` is a JSON literal: strings need JSON

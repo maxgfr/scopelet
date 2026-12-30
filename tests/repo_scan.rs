@@ -276,3 +276,64 @@ fn a_scan_stops_before_the_file_that_would_exceed_its_byte_cap() {
         "{manifest}"
     );
 }
+
+/// An include glob picks files of the scope: what the scope leaves out stays
+/// out, as every view of a repository says.
+#[test]
+fn include_globs_do_not_admit_hidden_or_ignored_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    for folder in ["target", ".github", "src/deep"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "ignored.rs\ntarget/\n").unwrap();
+    for file in [
+        "ignored.rs",
+        ".env",
+        ".hidden.rs",
+        "target/x.rs",
+        ".github/a.yml",
+        "shown.rs",
+        "src/a.rs",
+        "src/deep/b.rs",
+        "src/c.md",
+    ] {
+        std::fs::write(root.join(file), "needle\n").unwrap();
+    }
+    let sources = |globs: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "query",
+            "--repo",
+            root.to_str().unwrap(),
+            "--find",
+            "needle",
+        ];
+        args.extend(globs);
+        let view = ok(cli(&dir.path().join("cache"), "1", &args, None));
+        assert_eq!(view["scan_complete"], true);
+        view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["source"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let all = ["shown.rs", "src/a.rs", "src/c.md", "src/deep/b.rs"];
+    assert_eq!(sources(&[]), all);
+    assert_eq!(sources(&["--include", "**"]), all);
+    let rust = ["shown.rs", "src/a.rs", "src/deep/b.rs"];
+    assert_eq!(sources(&["--include", "*.rs"]), rust);
+    assert_eq!(sources(&["--include", "src/**"]), all[1..]);
+    assert_eq!(
+        sources(&[
+            "--include",
+            "*.rs",
+            "--include",
+            "*.md",
+            "--exclude",
+            "src/deep"
+        ]),
+        all[..3]
+    );
+    assert!(sources(&["--include", ".env"]).is_empty());
+}

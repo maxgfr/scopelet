@@ -28,11 +28,16 @@ pub(crate) fn load_search(
         } => {
             let root = Path::new(path).canonicalize()?;
             ensure!(root.is_dir(), "repo source must be a directory");
-            let mut overrides = OverrideBuilder::new(&root);
+            // Included files are picked among those of the scope: given to the
+            // walk, a glob would also admit the hidden and ignored files it
+            // matches (`*` matches `.env`).
+            let mut included = OverrideBuilder::new(&root);
             for glob in include {
                 ensure!(!glob.starts_with('!'), "include globs cannot start with !");
-                overrides.add(glob)?;
+                included.add(glob)?;
             }
+            let included = included.build()?;
+            let mut overrides = OverrideBuilder::new(&root);
             for glob in exclude {
                 ensure!(!glob.starts_with('!'), "exclude globs cannot start with !");
                 overrides.add(&format!("!{glob}"))?;
@@ -60,7 +65,9 @@ pub(crate) fn load_search(
                         continue;
                     }
                 };
-                if !entry.file_type().is_some_and(|t| t.is_file()) {
+                if !entry.file_type().is_some_and(|t| t.is_file())
+                    || included.matched(entry.path(), false).is_ignore()
+                {
                     continue;
                 }
                 // Oversize files are not read and never counted toward the cap.
