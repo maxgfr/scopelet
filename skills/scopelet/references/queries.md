@@ -115,7 +115,8 @@ this session when the host names it, else of the whole cache. The first of the
 `notes` says which run that is; when it is not the one meant, use the ID of the
 view's own header. Use the returned
 `next_offset`, not an inferred page size; `--offset` cannot be combined with
-`--start`/`--end`. A blob is paged by lines: when the requested lines do not
+`--start`/`--end`, and is refused for a blob, `--raw` or `--manifest`, which have
+no records to page. A blob is paged by lines: when the requested lines do not
 all fit, the view shows the first ones and `next_start` names the line to pass
 to `--start` next. Only a single line longer than the budget is still a
 `blocked_record`. If the next record of an artifact

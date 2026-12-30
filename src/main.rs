@@ -895,6 +895,10 @@ fn execute(cli: Cli) -> Result<i32> {
                 None => store.resolve(&id)?,
             };
             let note = note.map(|last| last.note());
+            ensure!(
+                offset == 0 || !find.is_empty() || !(raw || manifest || id.starts_with("blob:")),
+                "--offset pages the records of an artifact or of a search; page a blob by lines with --start and --end"
+            );
             let max_bytes = match &note {
                 Some(note) => max_bytes - serde_json::to_vec(note)?.len() - 16,
                 None => max_bytes,

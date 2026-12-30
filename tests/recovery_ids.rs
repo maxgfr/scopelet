@@ -500,3 +500,30 @@ fn expand_finds_json_text_as_the_view_shows_it() {
     assert_eq!(find(&lines, &["\"id\":700,"])["total_records"], 0);
     assert_eq!(find("plain {\"a\": 1}\n", &["\"a\":1"])["total_records"], 0);
 }
+
+/// `--offset` pages records. A blob is paged by lines, and neither a manifest
+/// nor raw bytes are paged at all: the flag was accepted and did nothing.
+#[test]
+fn an_offset_that_would_page_nothing_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = compressed(dir.path(), &log(500));
+    let store = Store::open(Some(dir.path().into())).unwrap();
+    let blob = store.references(&artifact).unwrap().remove(0);
+    for args in [
+        &["expand", &blob, "--offset", "2"][..],
+        &["expand", &blob, "--raw", "--offset", "2"],
+        &["expand", &artifact, "--manifest", "--offset", "2"],
+    ] {
+        let output = cli(dir.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains("--offset"), "{args:?}: {error}");
+    }
+    for args in [
+        &["expand", &blob, "--offset", "0"][..],
+        &["expand", &artifact, "--offset", "1"],
+        &["expand", &blob, "--find", "line 0", "--offset", "1"],
+    ] {
+        json(&cli(dir.path(), args));
+    }
+}
