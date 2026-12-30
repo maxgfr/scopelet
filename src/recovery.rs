@@ -183,15 +183,16 @@ pub fn page(store: &Store, id: &str, start: usize, end: usize, budget: usize) ->
         return render(&data, store, budget, 0);
     }
     let record = &data.records[0];
-    // Where each line ends: a prefix of whole lines is a slice of the text.
-    let ends: Vec<usize> = record
-        .text
-        .split_inclusive('\n')
-        .scan(0, |end, line| {
-            *end += line.len();
-            Some(*end)
-        })
-        .collect();
+    // Where each line ends, up to the first past the budget: a prefix of whole
+    // lines is a slice of the text, and a longer one cannot fit.
+    let mut ends: Vec<usize> = Vec::new();
+    for line in record.text.split_inclusive('\n') {
+        let start = ends.last().copied().unwrap_or(0);
+        if start > budget {
+            break;
+        }
+        ends.push(start + line.len());
+    }
     let first = record.start_line.unwrap_or(start);
     // A candidate copies its own lines only, never the whole selection.
     let take = |count: usize| Dataset {
@@ -212,11 +213,9 @@ pub fn page(store: &Store, id: &str, start: usize, end: usize, budget: usize) ->
             text_truncated: record.text_truncated,
         }],
     };
-    // The largest prefix of whole lines that fits, by bisection. A prefix
-    // longer than the budget cannot fit, which bounds the search from above
-    // without rendering it.
-    let beyond = ends.partition_point(|&end| end <= budget) + 1;
-    let (mut fits, mut over) = (0, beyond.min(ends.len()));
+    // The largest prefix of whole lines that fits, by bisection: neither the
+    // whole selection nor a prefix past the budget does.
+    let (mut fits, mut over) = (0, ends.len());
     while over - fits > 1 {
         let mid = (fits + over) / 2;
         if measure(&take(mid), Some(first + mid)).is_some() {

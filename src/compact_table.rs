@@ -389,6 +389,8 @@ pub(crate) fn projection(
         .collect();
     let mut keys: Vec<&str> = every.iter().copied().collect();
     keys.retain(|k| objects.iter().all(|o| o.contains_key(*k)));
+    // Sorted, as what is taken from them: searched, not read through, since an
+    // object may have tens of thousands of fields.
     let short = |v: &Value| match v {
         Value::String(s) => s.len() <= PROJECTED_STRING,
         Value::Array(_) | Value::Object(_) => false,
@@ -412,11 +414,16 @@ pub(crate) fn projection(
             .into_iter()
             .find(|k| links.contains(k))
             .unwrap_or(links[0]);
-        kept.retain(|k| *k == keep || !links.contains(k));
+        kept.retain(|k| *k == keep || links.binary_search(k).is_err());
         omitted.extend(links.iter().filter(|k| **k != keep));
         omitted.sort_unstable();
     }
-    omitted.extend(every.iter().copied().filter(|k| !keys.contains(k)));
+    omitted.extend(
+        every
+            .iter()
+            .copied()
+            .filter(|k| keys.binary_search(k).is_err()),
+    );
     omitted.sort_unstable();
     let (columns, fixed): (Vec<&str>, Vec<&str>) = kept
         .iter()
@@ -528,6 +535,16 @@ pub(crate) fn envelope(value: &Value, limit: usize) -> Option<String> {
         return None;
     }
     let first = items[0].as_object()?;
+    // Every value of a row is written, in it or as a constant: one that cannot
+    // fit settles it before anything is copied.
+    let too_long = |value: &Value| match value {
+        // A CSV cell escapes less than JSON does.
+        Value::String(text) => text.len() > limit,
+        _ => crate::encoding::size(value, limit).is_none(),
+    };
+    if first.values().any(too_long) {
+        return None;
+    }
     if !items
         .iter()
         .all(|item| item.as_object().is_some_and(|o| o.keys().eq(first.keys())))
