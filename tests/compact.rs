@@ -4117,3 +4117,24 @@ fn a_dated_file_name_does_not_hide_that_a_text_is_a_listing() {
         "{text}"
     );
 }
+
+/// A match cut for its length, or standing for identical ones, is in view.
+#[test]
+fn a_file_whose_matches_are_all_shown_counts_none_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: String = (0..60)
+        .map(|i| {
+            let text = if i == 30 {
+                format!("needle {}", "word ".repeat(1800))
+            } else {
+                format!("needle {} {}", letters(i * 31), letters(i * 57 + 9))
+            };
+            format!("a.rs:{}:{text}\n", i * 7 + 1)
+        })
+        .collect();
+    let text = anchored(dir.path(), &raw, Some(Profile::Search), &[]);
+    assert!(text.contains("text_truncated"), "{text}");
+    assert!(first_line(&text).contains("omitted=0 "), "{text}");
+    assert!(text.contains(" file=a.rs\n"), "{text}");
+    assert!(!text.contains("more="), "{text}");
+}

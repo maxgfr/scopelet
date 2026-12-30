@@ -2976,11 +2976,16 @@ fn render(
         })
     }
     let paths = totals;
+    // A match cut for its length is shown, and so are those a unit stands for.
     let mut shown: HashMap<&str, usize> = HashMap::default();
     if totals.is_some() {
-        for &k in selected {
-            if let Some((path, true)) = file_in(paths, &units[k]) {
-                *shown.entry(path).or_default() += 1;
+        for unit in selected.iter().map(|&k| &units[k]) {
+            if let Some((path, true)) = unit.line.as_deref().and_then(|l| search_line(l, |_| false))
+            {
+                *shown.entry(path).or_default() += match unit.label {
+                    Label::Run { n, .. } | Label::Repeat { n, .. } | Label::Similar { n, .. } => n,
+                    Label::Line(_) | Label::Prefix(_) => 1,
+                };
             }
         }
     }
