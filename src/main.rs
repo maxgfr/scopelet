@@ -580,32 +580,33 @@ fn execute(cli: Cli) -> Result<i32> {
             max_bytes.is_none_or(|b| (1024..=1024 * 1024).contains(&b)),
             "max_bytes must be 1024..1048576"
         );
-        let (bytes, read) = process::read_input(MAX_INPUT + 1, &cancel);
+        let mut input = process::Input::open(&cancel)?;
+        let (bytes, read) = input.read_past(MAX_INPUT);
+        let cancelled = || cancel.load(Ordering::SeqCst);
+        let emit = |bytes: &[u8]| {
+            if cancelled() {
+                process::end_soon();
+            }
+            emit(bytes, false)
+        };
         let bytes: &'static [u8] = bytes.leak();
         if read.is_err() || bytes.len() > MAX_INPUT {
             // Cut short, or too large to compress: passed on as it comes.
-            emit(bytes, false)?;
+            emit(bytes)?;
             read?;
             loop {
-                let (chunk, read) = process::read_input(1 << 16, &cancel);
-                emit(&chunk, false)?;
-                read?;
-                if cancel.load(Ordering::SeqCst) {
-                    return Ok(130);
-                }
+                // As each read returns: the reader may be following it.
+                let chunk = input.read_some()?;
                 if chunk.is_empty() {
-                    return Ok(0);
+                    return Ok(if cancelled() { 130 } else { 0 });
                 }
+                emit(chunk)?;
             }
         }
         pass_through_on_panic(vec![(bytes, false)], None, 0);
         let output = compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
-        emit(&output, false)?;
-        return Ok(if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            130
-        } else {
-            0
-        });
+        emit(&output)?;
+        return Ok(if cancelled() { 130 } else { 0 });
     }
     let store = Store::open(cli.cache_dir)?;
     match cli.command {
@@ -645,7 +646,7 @@ fn execute(cli: Cli) -> Result<i32> {
             );
             let mut request = if let Some(spec) = spec {
                 let bytes = if spec == "-" {
-                    let (bytes, read) = process::read_input(1024 * 1024 + 1, &cancel);
+                    let (bytes, read) = process::Input::open(&cancel)?.read_past(1024 * 1024);
                     if cancel.load(Ordering::SeqCst) {
                         return Ok(130);
                     }

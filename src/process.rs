@@ -291,49 +291,100 @@ pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
     Ok(())
 }
 
-/// Up to `limit` bytes of standard input, until it ends or `cancel` is set.
-/// What it still sends within a grace period of the signal is read too: Ctrl-C
-/// reaches a whole pipeline, whose first command may have a last word.
-#[cfg(unix)]
-pub fn read_input(limit: usize, cancel: &AtomicBool) -> (Vec<u8>, std::io::Result<()>) {
-    use std::os::fd::{AsFd, AsRawFd};
-    let mut bytes = Vec::new();
-    // Not through the buffer of `Stdin`, whose content no poll would see.
-    let mut input = match std::io::stdin().as_fd().try_clone_to_owned() {
-        Ok(input) => std::fs::File::from(input),
-        Err(error) => return (bytes, Err(error)),
-    };
-    let mut buffer = vec![0; 1 << 16];
-    let mut cancelled: Option<Instant> = None;
-    while bytes.len() < limit {
-        if cancel.load(Ordering::SeqCst)
-            && cancelled.get_or_insert_with(Instant::now).elapsed() >= GRACE
-        {
-            break;
-        }
-        if !readable(input.as_raw_fd()) {
-            continue;
-        }
-        let room = buffer.len().min(limit - bytes.len());
-        match input.read(&mut buffer[..room]) {
-            Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                ) => {}
-            Err(error) => return (bytes, Err(error)),
-        }
-    }
-    (bytes, Ok(()))
+/// Standard input, read until it ends or `cancel` is set. What it still sends
+/// within a grace period of the signal is read too: Ctrl-C reaches a whole
+/// pipeline, whose first command may have a last word.
+pub struct Input<'a> {
+    #[cfg(unix)]
+    input: std::fs::File,
+    #[cfg(not(unix))]
+    input: std::io::Stdin,
+    buffer: Vec<u8>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    cancel: &'a AtomicBool,
+    #[cfg(unix)]
+    cancelled: Option<Instant>,
 }
 
-#[cfg(not(unix))]
-pub fn read_input(limit: usize, _cancel: &AtomicBool) -> (Vec<u8>, std::io::Result<()>) {
-    let mut bytes = Vec::new();
-    let read = std::io::stdin().take(limit as u64).read_to_end(&mut bytes);
-    (bytes, read.map(|_| ()))
+impl<'a> Input<'a> {
+    pub fn open(cancel: &'a AtomicBool) -> std::io::Result<Self> {
+        // Not through the buffer of `Stdin`, whose content no poll would see.
+        #[cfg(unix)]
+        let input = {
+            use std::os::fd::AsFd;
+            std::io::stdin().as_fd().try_clone_to_owned()?.into()
+        };
+        #[cfg(not(unix))]
+        let input = std::io::stdin();
+        Ok(Self {
+            input,
+            buffer: vec![0; 1 << 16],
+            cancel,
+            #[cfg(unix)]
+            cancelled: None,
+        })
+    }
+
+    /// What one read returns, as soon as there is something; empty at the end.
+    pub fn read_some(&mut self) -> std::io::Result<&[u8]> {
+        loop {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                if self.cancel.load(Ordering::SeqCst)
+                    && self.cancelled.get_or_insert_with(Instant::now).elapsed() >= GRACE
+                {
+                    return Ok(&[]);
+                }
+                if !readable(self.input.as_raw_fd()) {
+                    continue;
+                }
+            }
+            match self.input.read(&mut self.buffer) {
+                Ok(n) => return Ok(&self.buffer[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Everything up to the end, or a little more than `limit` bytes: with
+    /// what was read before an error.
+    pub fn read_past(&mut self, limit: usize) -> (Vec<u8>, std::io::Result<()>) {
+        let mut bytes = Vec::new();
+        while bytes.len() <= limit {
+            match self.read_some() {
+                Ok([]) => break,
+                Ok(read) => bytes.extend_from_slice(read),
+                Err(error) => return (bytes, Err(error)),
+            }
+        }
+        (bytes, Ok(()))
+    }
+}
+
+/// Bound the writing of what a termination signal left to write: a second from
+/// the first call, the process ends with status 130 whether or not its reader
+/// took it all, since no second signal may come.
+pub fn end_soon() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            // Not `exit`: it would wait for the lock of the blocked output.
+            #[cfg(unix)]
+            // SAFETY: ends the process without running any handler.
+            unsafe {
+                libc::_exit(130)
+            };
+            #[cfg(not(unix))]
+            std::process::exit(130);
+        });
+    });
 }
 
 #[cfg(unix)]
@@ -371,12 +422,12 @@ impl Guard {
     fn new(group: u32) -> Option<Self> {
         use std::os::fd::AsRawFd;
         let (reader, pipe) = std::io::pipe().ok()?;
-        let end = reader.as_raw_fd();
+        let (end, writer) = (reader.as_raw_fd(), pipe.as_raw_fd());
         // SAFETY: the child calls only async-signal-safe functions, on its own
         // descriptors and stack, and leaves with `_exit`.
         match unsafe { libc::fork() } {
             -1 => None,
-            0 => unsafe { Self::watch(end, group as libc::pid_t) },
+            0 => unsafe { Self::watch(end, writer, group as libc::pid_t) },
             pid => Some(Self { pipe, pid }),
         }
     }
@@ -384,9 +435,11 @@ impl Guard {
     /// # Safety
     /// Only in the child of a `fork`: it closes every other descriptor (the
     /// host waits for the end of those it gave this process) and never returns.
-    unsafe fn watch(end: libc::c_int, group: libc::pid_t) -> ! {
+    unsafe fn watch(end: libc::c_int, writer: libc::c_int, group: libc::pid_t) -> ! {
         unsafe {
             libc::setsid();
+            // Wherever it is: with its own copy open, the pipe never ends.
+            libc::close(writer);
             for fd in (0..libc::getdtablesize().min(4096)).filter(|&fd| fd != end) {
                 libc::close(fd);
             }

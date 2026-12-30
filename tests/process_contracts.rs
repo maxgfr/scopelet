@@ -509,10 +509,42 @@ fn termination_signals_end_a_write_nobody_reads() {
 /// running, with its locks and ports.
 #[test]
 fn a_killed_wrapper_takes_its_command_with_it() {
+    kill_a_wrapper(0);
+}
+
+/// The same under a host that leaves it thousands of open files: whatever the
+/// numbers of its own, the guard sees their end.
+#[test]
+fn a_killed_wrapper_with_many_open_files_takes_its_command_with_it() {
+    kill_a_wrapper(4200);
+}
+
+fn kill_a_wrapper(inherited: i32) {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let mark = dir.path().join("pids");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scopelet"));
+    // SAFETY: only async-signal-safe calls between the fork and the exec.
+    unsafe {
+        command.pre_exec(move || {
+            if inherited > 0 {
+                let mut limit: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+                limit.rlim_cur = limit.rlim_max.min(8192);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Over those closed by the exec too, which would leave holes.
+                for fd in 3..inherited {
+                    if libc::dup2(2, fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+            }
+            Ok(())
+        })
+    };
+    let mut child = command
         .env("HOME", dir.path())
         .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
         .args(["run", "--auto", "--", "sh", "-c"])
@@ -615,4 +647,76 @@ fn termination_signals_end_a_read_of_standard_input() {
             assert_eq!(printed, expected, "signal {signal}, {args:?}");
         }
     }
+}
+
+/// Past the size it compresses, an input is passed on as it comes: a reader
+/// following it does not wait for the next 64 KiB.
+#[test]
+fn an_oversized_input_is_passed_on_as_it_comes() {
+    use std::io::{Read, Write};
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", home.path())
+        .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+        .arg("compress")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let size = scopelet::store::MAX_INPUT + 1;
+    let (sent, received) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut start = vec![0; size];
+        stdout.read_exact(&mut start).unwrap();
+        sent.send(()).unwrap();
+        let mut end = [0; 4];
+        stdout.read_exact(&mut end).unwrap();
+        sent.send(()).unwrap();
+        end
+    });
+    stdin.write_all(&vec![b'x'; size]).unwrap();
+    received.recv_timeout(Duration::from_secs(20)).unwrap();
+    stdin.write_all(b"end\n").unwrap();
+    let followed = received.recv_timeout(Duration::from_secs(5));
+    // Its end releases the reader either way.
+    drop(stdin);
+    assert_eq!(&reader.join().unwrap(), b"end\n");
+    assert!(child.wait().unwrap().success());
+    assert!(followed.is_ok(), "held back until the input ended");
+}
+
+/// One signal is enough even when nobody reads what is left to write.
+#[test]
+fn a_termination_signal_does_not_wait_for_a_stalled_reader() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", home.path())
+        .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+        .arg("compress")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // Binary: passed through whole, more than a pipe holds.
+    stdin.write_all(&vec![0xff; 300_000]).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    // SAFETY: signals the child just started, not waited for yet.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("still writing after the signal");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(130));
+    drop(stdin);
 }
