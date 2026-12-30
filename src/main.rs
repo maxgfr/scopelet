@@ -7,7 +7,7 @@ use scopelet::{
     store::{MAX_INPUT, Store, read_bounded},
 };
 use serde_json::json;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{
@@ -574,23 +574,23 @@ fn execute(cli: Cli) -> Result<i32> {
             max_bytes.is_none_or(|b| (1024..=1024 * 1024).contains(&b)),
             "max_bytes must be 1024..1048576"
         );
-        let mut bytes = Vec::new();
-        let read = std::io::stdin()
-            .take(MAX_INPUT as u64 + 1)
-            .read_to_end(&mut bytes);
+        let (bytes, read) = process::read_input(MAX_INPUT + 1, &cancel);
         let bytes: &'static [u8] = bytes.leak();
         if read.is_err() || bytes.len() > MAX_INPUT {
             // Cut short, or too large to compress: passed on as it comes.
             emit(bytes, false)?;
             read?;
-            let mut chunk = vec![0; 1 << 16];
-            while !cancel.load(Ordering::SeqCst) {
-                match std::io::stdin().read(&mut chunk)? {
-                    0 => return Ok(0),
-                    n => emit(&chunk[..n], false)?,
+            loop {
+                let (chunk, read) = process::read_input(1 << 16, &cancel);
+                emit(&chunk, false)?;
+                read?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(130);
+                }
+                if chunk.is_empty() {
+                    return Ok(0);
                 }
             }
-            return Ok(130);
         }
         pass_through_on_panic(vec![(bytes, false)], None, 0);
         let output = compress::automatic_recorded("cli", bytes, cli.cache_dir, profile, max_bytes);
@@ -639,10 +639,11 @@ fn execute(cli: Cli) -> Result<i32> {
             );
             let mut request = if let Some(spec) = spec {
                 let bytes = if spec == "-" {
-                    let mut bytes = Vec::new();
-                    std::io::stdin()
-                        .take(1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)?;
+                    let (bytes, read) = process::read_input(1024 * 1024 + 1, &cancel);
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(130);
+                    }
+                    read?;
                     ensure!(bytes.len() <= 1024 * 1024, "request over 1 MiB");
                     bytes
                 } else {

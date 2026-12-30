@@ -570,3 +570,49 @@ fn a_finished_command_keeps_what_it_left_running() {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert!(alive, "a background process was killed");
 }
+
+/// Waiting for an input that does not come ends with the signal, and what came
+/// before it is not lost.
+#[test]
+fn termination_signals_end_a_read_of_standard_input() {
+    use std::io::{Read, Write};
+    let home = tempfile::tempdir().unwrap();
+    for (args, input, expected) in [
+        (&["compress"][..], "first line\n", "first line\n"),
+        (&["query", "--spec", "-"], "{\"version\":", ""),
+    ] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+                .env("HOME", home.path())
+                .env("SCOPELET_CACHE_DIR", home.path().join("cache"))
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            // SAFETY: signals the child just started, not waited for yet.
+            unsafe { libc::kill(child.id() as i32, signal) };
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    let _ = child.kill();
+                    panic!("signal {signal} did not end {args:?}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            drop(stdin);
+            assert_eq!(status.code(), Some(130), "signal {signal}, {args:?}");
+            let mut printed = String::new();
+            let mut stdout = child.stdout.take().unwrap();
+            stdout.read_to_string(&mut printed).unwrap();
+            assert_eq!(printed, expected, "signal {signal}, {args:?}");
+        }
+    }
+}

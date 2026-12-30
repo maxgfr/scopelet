@@ -162,16 +162,18 @@ fn cut_character(head: &[u8]) -> usize {
     0
 }
 
-/// Wait until the pipe has bytes, or POLL elapses so cancellation stays responsive.
+/// Wait until the pipe has bytes, or POLL elapses so cancellation stays responsive;
+/// whether a read has something to say (its end and an error included).
 /// Sleeping instead would cap a stream at one pipe buffer per poll interval.
 #[cfg(unix)]
-fn wait_readable(fd: std::os::fd::RawFd) {
+fn readable(fd: std::os::fd::RawFd) -> bool {
     let mut watch = libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    unsafe { libc::poll(&mut watch, 1, POLL.as_millis() as libc::c_int) };
+    // SAFETY: one valid descriptor entry, which outlives the call.
+    unsafe { libc::poll(&mut watch, 1, POLL.as_millis() as libc::c_int) > 0 }
 }
 
 #[cfg(unix)]
@@ -192,7 +194,7 @@ fn drain(
             Ok(n) => kept.push(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                wait_readable(reader.as_raw_fd())
+                readable(reader.as_raw_fd());
             }
             Err(_) => break true,
         }
@@ -287,6 +289,51 @@ pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
 pub fn cancel_on_termination(cancel: Arc<AtomicBool>) -> Result<()> {
     ctrlc::set_handler(move || cancel.store(true, Ordering::SeqCst))?;
     Ok(())
+}
+
+/// Up to `limit` bytes of standard input, until it ends or `cancel` is set.
+/// What it still sends within a grace period of the signal is read too: Ctrl-C
+/// reaches a whole pipeline, whose first command may have a last word.
+#[cfg(unix)]
+pub fn read_input(limit: usize, cancel: &AtomicBool) -> (Vec<u8>, std::io::Result<()>) {
+    use std::os::fd::{AsFd, AsRawFd};
+    let mut bytes = Vec::new();
+    // Not through the buffer of `Stdin`, whose content no poll would see.
+    let mut input = match std::io::stdin().as_fd().try_clone_to_owned() {
+        Ok(input) => std::fs::File::from(input),
+        Err(error) => return (bytes, Err(error)),
+    };
+    let mut buffer = vec![0; 1 << 16];
+    let mut cancelled: Option<Instant> = None;
+    while bytes.len() < limit {
+        if cancel.load(Ordering::SeqCst)
+            && cancelled.get_or_insert_with(Instant::now).elapsed() >= GRACE
+        {
+            break;
+        }
+        if !readable(input.as_raw_fd()) {
+            continue;
+        }
+        let room = buffer.len().min(limit - bytes.len());
+        match input.read(&mut buffer[..room]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return (bytes, Err(error)),
+        }
+    }
+    (bytes, Ok(()))
+}
+
+#[cfg(not(unix))]
+pub fn read_input(limit: usize, _cancel: &AtomicBool) -> (Vec<u8>, std::io::Result<()>) {
+    let mut bytes = Vec::new();
+    let read = std::io::stdin().take(limit as u64).read_to_end(&mut bytes);
+    (bytes, read.map(|_| ()))
 }
 
 #[cfg(unix)]
