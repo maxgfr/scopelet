@@ -118,7 +118,11 @@ shorter than the time a view stays in use.
 
 Commands use argument vectors rather than shell interpolation, inherit the
 caller's working directory/environment, and execute once. Stdin is closed.
-On Unix, timeout/cancellation terminates the process group. A signal that comes while Scopelet
+On Unix, timeout/cancellation terminates the process group. Scopelet killed with
+SIGKILL, as a host aborts a command, takes the command's group with it: a small
+process outside of both groups waits on a pipe that closes with Scopelet, and is
+gone once the capture is over. A signal also ends a wait for standard input
+(`compress` then writes what it had read). A signal that comes while Scopelet
 writes its own output ends it at once, so a reader that stopped reading without
 leaving never holds it. Return codes are
 preserved, with 124/130 for timeout/interruption. A stream over the capture limit keeps its

@@ -503,3 +503,70 @@ fn termination_signals_end_a_write_nobody_reads() {
         }
     }
 }
+
+/// A host that aborts a command kills its process group. SIGKILL ends Scopelet
+/// before it can stop anything, and the command has a group of its own: it kept
+/// running, with its locks and ports.
+#[test]
+fn a_killed_wrapper_takes_its_command_with_it() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("pids");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", dir.path())
+        .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
+        .args(["run", "--auto", "--", "sh", "-c"])
+        .arg("sleep 30 & echo $$ $! > \"$0.new\"; mv \"$0.new\" \"$0\"; wait")
+        .arg(&mark)
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !mark.exists() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The guard starts right after the command does.
+    thread::sleep(Duration::from_millis(100));
+    // SAFETY: the group of the child just started, which was not waited for.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait().unwrap();
+    let pids = std::fs::read_to_string(&mark).unwrap();
+    let killed = Instant::now();
+    for pid in pids.split_whitespace().map(|p| p.parse::<i32>().unwrap()) {
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            if killed.elapsed() > Duration::from_secs(5) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("{pid} survived its wrapper");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A process a finished command leaves behind on purpose keeps running, as it
+/// does without Scopelet, and nothing of Scopelet stays with it.
+#[test]
+fn a_finished_command_keeps_what_it_left_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_scopelet"))
+        .env("HOME", dir.path())
+        .env("SCOPELET_CACHE_DIR", dir.path().join("cache"))
+        .args(["run", "--auto", "--", "sh", "-c"])
+        .arg("sleep 30 >/dev/null 2>&1 & echo $!")
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    // SAFETY: the process started above; signal 0 only asks for its existence.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(alive, "a background process was killed");
+}

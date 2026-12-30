@@ -306,6 +306,71 @@ fn prepare(command: &mut Command) -> &mut Command {
         .process_group(0)
 }
 
+/// Stops a command whose Scopelet was killed. A host aborts a command by
+/// killing its process group, and the command has a group of its own: a
+/// SIGKILL, which nothing can catch, would end Scopelet and leave the command
+/// running. A small process outside of both groups waits on a pipe only this
+/// one holds: it reads a byte when the capture is over, and the end of the pipe
+/// when this process died before that.
+#[cfg(unix)]
+struct Guard {
+    pipe: std::io::PipeWriter,
+    pid: libc::pid_t,
+}
+
+#[cfg(unix)]
+impl Guard {
+    /// Best effort: without one, only a SIGKILL of this process is missed.
+    fn new(group: u32) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let (reader, pipe) = std::io::pipe().ok()?;
+        let end = reader.as_raw_fd();
+        // SAFETY: the child calls only async-signal-safe functions, on its own
+        // descriptors and stack, and leaves with `_exit`.
+        match unsafe { libc::fork() } {
+            -1 => None,
+            0 => unsafe { Self::watch(end, group as libc::pid_t) },
+            pid => Some(Self { pipe, pid }),
+        }
+    }
+
+    /// # Safety
+    /// Only in the child of a `fork`: it closes every other descriptor (the
+    /// host waits for the end of those it gave this process) and never returns.
+    unsafe fn watch(end: libc::c_int, group: libc::pid_t) -> ! {
+        unsafe {
+            libc::setsid();
+            for fd in (0..libc::getdtablesize().min(4096)).filter(|&fd| fd != end) {
+                libc::close(fd);
+            }
+            let mut byte = 0u8;
+            loop {
+                match libc::read(end, (&raw mut byte).cast(), 1) {
+                    0 => {
+                        libc::kill(-group, libc::SIGKILL);
+                        break;
+                    }
+                    -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+                    _ => break,
+                }
+            }
+            libc::_exit(0)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = self.pipe.write_all(b"\n");
+        // SAFETY: reaps the child this guard started, once.
+        while unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+    }
+}
+
 /// Start `command`. A script without a `#!` line is run by `/bin/sh`, as
 /// `execvp` and every shell do: Linux refuses to execute it by itself, and a
 /// command that works in a terminal must not fail for being wrapped.
@@ -391,6 +456,8 @@ pub fn capture(
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = spawn(command).with_context(|| format!("start {program}"))?;
     let pid = child.id();
+    // Before the threads below: a fork copies the calling one only.
+    let _guard = Guard::new(pid);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     if let Err(error) = nonblocking(&stdout).and_then(|()| nonblocking(&stderr)) {
